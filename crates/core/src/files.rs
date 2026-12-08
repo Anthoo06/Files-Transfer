@@ -36,9 +36,12 @@ pub fn sanitize_name(raw: &str) -> String {
     if s.chars().count() > 180 {
         let ext = Path::new(&s).extension().map(|e| e.to_string_lossy().chars().take(20).collect::<String>());
         let stem: String = s.chars().take(150).collect();
+        // La coupure peut tomber juste après un espace ou un point : Windows les retire
+        // en fin de nom, le fichier écrit n'aurait plus le nom prévu
+        let stem = stem.trim_end_matches(['.', ' ']);
         s = match ext {
             Some(e) => format!("{stem}.{e}"),
-            None => stem,
+            None => stem.to_string(),
         };
     }
     // Noms réservés de Windows (« CON .txt » et « COM¹ » le sont aussi)
@@ -896,9 +899,13 @@ pub fn free_space(dir: &Path) -> Option<u64> {
 
 /// Programme ou script : à ne lancer que si l'on fait confiance à l'expéditeur.
 pub fn is_risky(name: &str) -> bool {
-    const EXT: [&str; 30] = [
-        "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "cpl", "lnk", "url", "js", "jse", "vbs", "vbe", "wsf", "wsh", "ps1", "psm1", "hta",
-        "reg", "jar", "dll", "sys", "inf", "chm", "iso", "img", "vhd",
+    // (Disques virtuels : ils s'ouvrent comme un lecteur et peuvent cacher un programme ;
+    // documents à macros : ils peuvent lancer du code à l'ouverture)
+    const EXT: &[&str] = &[
+        "exe", "msi", "msix", "msixbundle", "appx", "appxbundle", "msp", "mst", "bat", "cmd", "com", "scr", "pif", "cpl", "msc", "lnk", "url", "scf",
+        "website", "application", "appref-ms", "settingcontent-ms", "js", "jse", "vbs", "vbe", "wsf", "wsh", "wsc", "ws", "sct", "ps1", "psm1", "psd1",
+        "ps1xml", "psc1", "hta", "reg", "jar", "jnlp", "py", "pyw", "dll", "sys", "inf", "chm", "iso", "img", "vhd", "vhdx", "xll", "docm", "dotm",
+        "xlsm", "xltm", "xlam", "pptm", "potm", "ppam", "ppsm",
     ];
     Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| EXT.contains(&e.to_ascii_lowercase().as_str()))
 }
@@ -926,6 +933,9 @@ mod tests {
         assert_eq!(sanitize_name("C:\\a\\b.txt"), "b.txt");
         assert_eq!(sanitize_name("con.txt"), "_con.txt");
         assert_eq!(sanitize_name("COM1"), "_COM1");
+        let long = format!("{} {}", "a".repeat(149), "b".repeat(60));
+        assert_eq!(sanitize_name(&long), "a".repeat(149), "pas d'espace final après la coupure");
+        assert!(is_risky("disque.VHDX") && is_risky("budget.xlsm") && !is_risky("budget.xlsx"));
         assert_eq!(sanitize_name("a<b>c?.txt"), "a_b_c_.txt");
         assert_eq!(sanitize_name(".."), "fichier");
         assert_eq!(sanitize_name("x. . "), "x");

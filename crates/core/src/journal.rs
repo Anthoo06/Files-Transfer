@@ -49,7 +49,14 @@ pub fn log(config: &Path, line: &str) {
 pub fn crash_report(config: &Path, version: &str, what: &str) -> Option<PathBuf> {
     let d = dir(config);
     std::fs::create_dir_all(&d).ok()?;
-    let path = d.join(format!("plantage-{}.txt", stamp()));
+    // Deux plantages dans la même seconde (deux fils) : le second n'efface pas le premier
+    let base = stamp();
+    let mut path = d.join(format!("plantage-{base}.txt"));
+    let mut k = 2;
+    while path.exists() && k < 100 {
+        path = d.join(format!("plantage-{base}-{k}.txt"));
+        k += 1;
+    }
     let text = format!(
         "Transfert Fichier {version}\nWindows {}\nDate (UTC) : {}\n\n{what}\n",
         std::env::consts::ARCH,

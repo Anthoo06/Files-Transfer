@@ -175,7 +175,6 @@ pub struct Model {
     pub auth_error: Option<String>,
     pub friends: Vec<FriendView>,
     pub requests_in: Vec<RequestView>,
-    /// Demandes envoyées : (nom, arrivée chez l'ami)
     /// Demandes envoyées : nom, arrivée chez la personne, identifiant de son appareil
     pub requests_out: Vec<(String, bool, String)>,
     pub transfers: Vec<TransferView>,

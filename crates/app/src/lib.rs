@@ -154,6 +154,7 @@ pub struct App {
     draft: Option<Settings>,
     pwd_old: String,
     pwd_new: String,
+    pwd_new2: String,
     updates: Option<update::Updater>,
     // Historique
     history_open: bool,
@@ -167,6 +168,9 @@ pub struct App {
     confirm_close: bool,
     /// Fermeture confirmée : on ne redemande plus
     close_ok: bool,
+    /// Dossiers montrés récemment (« Afficher le dossier quand un fichier est reçu ») :
+    /// vingt fichiers reçus d'un coup n'ouvrent pas vingt fenêtres
+    revealed: Vec<(PathBuf, Instant)>,
 }
 
 impl App {
@@ -207,6 +211,8 @@ impl App {
             draft: None,
             pwd_old: String::new(),
             pwd_new: String::new(),
+            pwd_new2: String::new(),
+            revealed: Vec::new(),
             history_open: false,
             history_filter: String::new(),
             confirm_clear_history: false,
@@ -222,15 +228,22 @@ impl App {
         app
     }
 
-    fn snapshot(&self) -> View {
-        let mut m = self.core.lock();
+    fn snapshot(&mut self) -> View {
+        let core = self.core.clone();
+        let mut m = core.lock();
         let received = std::mem::take(&mut m.just_received);
+        let now = Instant::now();
         if m.settings.open_when_done {
-            for p in &received {
-                reveal(p);
+            // Une fenêtre par dossier, au plus toutes les 30 s (sur le dernier fichier reçu)
+            self.revealed.retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(30));
+            for p in received.iter().rev() {
+                let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+                if !self.revealed.iter().any(|(d, _)| *d == dir) {
+                    reveal(p);
+                    self.revealed.push((dir, now));
+                }
             }
         }
-        let now = Instant::now();
         View {
             conn: m.conn.clone(),
             account: m.account.clone(),
@@ -955,7 +968,9 @@ impl App {
         });
         if info {
             self.details = Some(f.id.clone());
-            self.friends_open = false;
+            // Fichiers en attente d'un destinataire abandonnés avec le panneau (sinon ils
+            // réapparaîtraient bien plus tard, à la prochaine ouverture)
+            self.close_friends();
         } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.selected = Some(f.id.clone());
             if !self.pending.is_empty() {
@@ -1109,7 +1124,7 @@ impl App {
                     return;
                 }
                 let now = unix_now();
-                let offset = local_offset_secs();
+                let now_offset = local_offset_at(now);
                 // Seules les lignes visibles sont dessinées (l'historique peut être long)
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 50.0, list.len(), |ui, range| {
                     for h in &list[range] {
@@ -1128,7 +1143,7 @@ impl App {
                                 };
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
-                                    ui.label(RichText::new(format!("{who} · {size} · {} · ", fmt_when(h.at, now, offset))).small().color(p.muted));
+                                    ui.label(RichText::new(format!("{who} · {size} · {} · ", fmt_when(h.at, now, local_offset_at(h.at), now_offset))).small().color(p.muted));
                                     let color = if h.ok { p.accent } else if h.text.starts_with("Échec") { p.danger } else { p.warn };
                                     // (seulement la première lettre : les noms et chemins gardent leur casse)
                                     let state = if h.ok { "terminé".to_string() } else { lower_first(&h.text) };
@@ -1238,9 +1253,16 @@ impl App {
                     egui::CollapsingHeader::new(RichText::new("Changer le mot de passe").color(p.muted)).show(ui, |ui| {
                         ui.add(theme::field(&mut self.pwd_old, "Mot de passe actuel", &p).password(true));
                         ui.add(theme::field(&mut self.pwd_new, "Nouveau mot de passe (8 caractères min.)", &p).password(true));
-                        let ok = !self.pwd_old.is_empty() && self.pwd_new.chars().count() >= 8;
+                        // Saisi deux fois : une faute de frappe rendrait le compte inaccessible
+                        // (le mot de passe ne peut pas être récupéré)
+                        ui.add(theme::field(&mut self.pwd_new2, "Confirmer le nouveau mot de passe", &p).password(true));
+                        let same = self.pwd_new == self.pwd_new2;
+                        let ok = !self.pwd_old.is_empty() && self.pwd_new.chars().count() >= 8 && same;
                         if theme::primary_button(ui, &p, "Changer le mot de passe", ok, None).clicked() && ok {
                             pwd = true;
+                        }
+                        if !same && !self.pwd_new2.is_empty() {
+                            ui.colored_label(p.danger, "Les mots de passe ne correspondent pas");
                         }
                     });
 
@@ -1293,6 +1315,7 @@ impl App {
         }
         if pwd {
             self.core.send(Cmd::ChangePassword { old: std::mem::take(&mut self.pwd_old), new: std::mem::take(&mut self.pwd_new) });
+            self.pwd_new2.clear();
         }
         if logout {
             self.core.send(Cmd::Logout);
@@ -1305,6 +1328,12 @@ impl App {
             self.details = None;
             self.confirm_remove = None;
             self.add_input.clear();
+            // Sinon l'historique (et un renommage en cours) réapparaîtraient à la connexion suivante
+            self.history_open = false;
+            self.history_filter.clear();
+            self.confirm_clear_history = false;
+            self.rename = None;
+            self.revealed.clear();
         }
         if !open || !self.settings_open {
             self.settings_open = false;
@@ -1312,6 +1341,7 @@ impl App {
             // Les mots de passe saisis ne restent pas en mémoire
             self.pwd_old.clear();
             self.pwd_new.clear();
+            self.pwd_new2.clear();
         }
     }
 
@@ -1659,7 +1689,13 @@ fn mix_text(p: &Palette) -> Color32 {
 fn badge_dot(painter: &egui::Painter, p: &Palette, c: Pos2, n: usize) {
     painter.circle_filled(c, 9.0, p.bg);
     painter.circle_filled(c, 7.5, p.accent);
-    painter.text(c, Align2::CENTER_CENTER, n.min(9).to_string(), title_font(10.5), p.on_accent);
+    // Au-delà de 9 : « 9+ » (et pas « 9 », qui laisserait croire qu'il n'y en a que 9)
+    let (text, r) = if n > 9 { ("9+".to_string(), 9.5) } else { (n.to_string(), 7.5) };
+    if n > 9 {
+        painter.rect_filled(egui::Rect::from_center_size(c, vec2(r * 2.4 + 3.0, 18.0)), 9.0, p.bg);
+        painter.rect_filled(egui::Rect::from_center_size(c, vec2(r * 2.4, 15.0)), 7.5, p.accent);
+    }
+    painter.text(c, Align2::CENTER_CENTER, text, title_font(10.5), p.on_accent);
 }
 
 /// Icône « deux personnes ».
@@ -1698,28 +1734,44 @@ fn clock_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
     painter.line_segment([c, c + vec2(3.2, 1.8)], s);
 }
 
-/// Décalage de l'heure locale par rapport à l'heure universelle (secondes).
-fn local_offset_secs() -> i64 {
+/// Décalage de l'heure locale par rapport à l'heure universelle (secondes) à la date
+/// `at` : un transfert de janvier s'affiche à l'heure d'hiver même consulté en été.
+fn local_offset_at(at: u64) -> i64 {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-        // SAFETY : structure de sortie valide pendant l'appel.
-        unsafe {
-            let mut tz: TIME_ZONE_INFORMATION = std::mem::zeroed();
-            let r = GetTimeZoneInformation(&mut tz);
-            // 1 : heure d'hiver, 2 : heure d'été (en vigueur maintenant)
-            let bias = tz.Bias + match r {
-                1 => tz.StandardBias,
-                2 => tz.DaylightBias,
-                _ => 0,
-            };
-            -(bias as i64) * 60
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+        let at = at as i64;
+        let (y, m, d) = civil(at.div_euclid(86_400));
+        let s = at.rem_euclid(86_400);
+        let utc = SYSTEMTIME { wYear: y as u16, wMonth: m as u16, wDayOfWeek: 0, wDay: d as u16, wHour: (s / 3600) as u16, wMinute: (s % 3600 / 60) as u16, wSecond: (s % 60) as u16, wMilliseconds: 0 };
+        // SAFETY : structures valides pendant l'appel (fuseau horaire actuel de Windows).
+        let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        if unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0 {
+            return 0;
         }
+        let local_secs = days_from_civil(local.wYear as i64, local.wMonth as u32, local.wDay as u32) * 86_400
+            + local.wHour as i64 * 3600
+            + local.wMinute as i64 * 60
+            + local.wSecond as i64;
+        local_secs - at
     }
     #[cfg(not(windows))]
     {
+        let _ = at;
         0
     }
+}
+
+/// Nombre de jours depuis 1970 d'une date du calendrier (inverse de [`civil`]).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// Date du calendrier (année, mois, jour) d'un nombre de jours depuis 1970.
@@ -1736,11 +1788,12 @@ fn civil(days: i64) -> (i64, u32, u32) {
 }
 
 /// « aujourd'hui 14:05 », « hier 09:12 », « 3 déc. 18:00 », « 3 déc. 2025 18:00 ».
-fn fmt_when(at: u64, now: u64, offset: i64) -> String {
+/// `offset` : décalage horaire à la date `at` ; `now_offset` : celui d'aujourd'hui.
+fn fmt_when(at: u64, now: u64, offset: i64, now_offset: i64) -> String {
     const MONTHS: [&str; 12] = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
     let local = at as i64 + offset;
     let (day, secs) = (local.div_euclid(86_400), local.rem_euclid(86_400));
-    let today = (now as i64 + offset).div_euclid(86_400);
+    let today = (now as i64 + now_offset).div_euclid(86_400);
     let hm = format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60);
     match today - day {
         0 => format!("aujourd'hui {hm}"),
@@ -1884,9 +1937,19 @@ mod tests {
         assert_eq!(civil(11_017), (2000, 3, 1));
         assert_eq!(civil(19_723), (2024, 1, 1));
         let now = 19_723 * 86_400 + 15 * 3600;
-        assert_eq!(fmt_when(now - 60, now, 0), "aujourd'hui 14:59");
-        assert_eq!(fmt_when(now - 86_400, now, 3600), "hier 16:00");
-        assert_eq!(fmt_when(now - 2 * 86_400, now, 0), "30 déc. 2023 15:00");
-        assert_eq!(fmt_when(now + 40 * 86_400, now + 45 * 86_400, 0), "10 févr. 15:00");
+        assert_eq!(fmt_when(now - 60, now, 0, 0), "aujourd'hui 14:59");
+        assert_eq!(fmt_when(now - 86_400, now, 3600, 3600), "hier 16:00");
+        assert_eq!(fmt_when(now - 2 * 86_400, now, 0, 0), "30 déc. 2023 15:00");
+        assert_eq!(fmt_when(now + 40 * 86_400, now + 45 * 86_400, 0, 0), "10 févr. 15:00");
+        // Heure d'hiver pour une date d'hiver, même consultée en été
+        assert_eq!(fmt_when(now, now + 180 * 86_400, 3600, 7200), "1 janv. 16:00");
+        // Fuseau de ce PC : décalage plausible, en quarts d'heure
+        let (winter, summer) = (local_offset_at(1_705_320_000), local_offset_at(1_720_000_000));
+        println!("décalage janvier {winter} s, juillet {summer} s");
+        assert!(winter.abs() <= 14 * 3600 && winter % 900 == 0 && summer.abs() <= 14 * 3600 && summer % 900 == 0);
+        for days in [-1, 0, 59, 11_017, 19_723, 20_000] {
+            let (y, m, d) = civil(days);
+            assert_eq!(days_from_civil(y, m, d), days);
+        }
     }
 }

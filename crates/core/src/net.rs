@@ -179,6 +179,11 @@ pub fn skeleton(name: &str) -> String {
         };
         s.push_str(mapped);
     }
+    // Nom sans lettre ni chiffre (émojis, symboles) : comparé tel quel, sinon tous
+    // ces noms auraient le même squelette vide et seraient signalés comme proches
+    if s.is_empty() {
+        return name.split_whitespace().collect::<String>().to_lowercase();
+    }
     // Groupes de lettres qui imitent une autre lettre (i, I et l sont déjà confondus)
     s.replace("rn", "m").replace("vv", "w").replace("cl", "d")
 }
@@ -258,5 +263,7 @@ mod tests {
         assert!(!same("Lucas", "Lucie"));
         assert!(!same("Tom", "Tim"));
         assert!(!same("Anna", "Hanna"));
+        assert!(!same("😀", "🎉"), "deux noms en émojis différents ne se ressemblent pas");
+        assert!(same("😀", " 😀 "));
     }
 }

@@ -74,18 +74,35 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     // Écrit à côté, force l'écriture sur le disque, puis remplace : une coupure de
     // courant laisse l'ancienne ou la nouvelle version, jamais un fichier à moitié écrit.
     let tmp = path.with_extension("tmp");
-    {
+    retry_locked(|| {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
+        f.sync_all()
+    })?;
+    retry_locked(|| std::fs::rename(&tmp, path))?;
     Ok(())
 }
 
+/// Réessaie pendant 2 s quand le fichier est tenu un instant par un autre programme
+/// (antivirus, sauvegarde, synchronisation OneDrive) au lieu d'échouer tout de suite.
+fn retry_locked<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match f() {
+            Err(e) if tries < 20 && (e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(32 | 33))) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
 fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
-    let bytes = std::fs::read(path).ok()?;
+    // Un fichier momentanément illisible n'est pas un fichier absent : le prendre pour
+    // vide ferait repartir d'une liste d'amis vide, enregistrée ensuite par-dessus
+    let bytes = retry_locked(|| std::fs::read(path)).ok()?;
     match serde_json::from_slice(&bytes) {
         Ok(v) => Some(v),
         Err(_) => {

@@ -329,6 +329,13 @@ mod win {
             if String::from_utf16_lossy(&buf[..n.max(0) as usize]) != "Transfert Fichier" {
                 return 1;
             }
+            // Même titre qu'une fenêtre de l'Explorateur ouverte sur le dossier de réception
+            // (« Transfert Fichier ») : seule une fenêtre de l'application compte
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+            if String::from_utf16_lossy(&class[..n.max(0) as usize]) != "Window Class" {
+                return 1;
+            }
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }
