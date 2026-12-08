@@ -9,13 +9,17 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tf_app::App;
-use tf_core::{Cmd, ConnState, Core, Dir, Model, Settings, Status, Theme};
+use tf_core::{Cmd, ConnState, Core, Dir, Halo, HaloTheme, LookMode, Model, Settings, Status, Theme};
 
 #[derive(Default)]
 struct Script {
     shot: Option<PathBuf>,
     select: Option<String>,
     settings: Option<bool>,
+    /// Paramètres › Apparence avec ces réglages
+    appearance: Option<Settings>,
+    /// Éditeur de halos avec ces halos
+    editor: Option<Vec<Halo>>,
     friends: Option<(bool, bool)>,
     update: bool,
     quit: bool,
@@ -46,6 +50,12 @@ impl eframe::App for Demo {
             }
             if let Some(open) = s.settings.take() {
                 self.app.open_settings(open);
+            }
+            if let Some(st) = s.appearance.take() {
+                self.app.demo_appearance(st);
+            }
+            if let Some(h) = s.editor.take() {
+                self.app.demo_editor(h);
             }
             if let Some(path) = s.shot.take() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| save_png(&path, &img))));
@@ -193,6 +203,45 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     set(&|s| s.friends = Some((false, false)));
     std::thread::sleep(Duration::from_millis(400));
 
+    // Apparence : halos (prêts ou personnels) ou une couleur
+    let halos = vec![
+        Halo { x: 0.12, y: 0.10, size: 520.0, color: [139, 92, 246] },
+        Halo { x: 0.92, y: 0.45, size: 380.0, color: [236, 72, 153] },
+        Halo { x: 0.45, y: 1.0, size: 760.0, color: [34, 211, 238] },
+        Halo { x: 0.70, y: 0.85, size: 180.0, color: [251, 146, 60] },
+    ];
+    let base = alice.model.lock().unwrap().settings.clone();
+    let mut st = base.clone();
+    st.theme = Theme::Aurore;
+    st.look.saved = vec![HaloTheme { name: "Soirée".into(), halos: halos.clone() }];
+    set(&|s| s.appearance = Some(st.clone()));
+    std::thread::sleep(Duration::from_millis(700));
+    shot("apparence-1-halos.png");
+    set(&|s| s.editor = Some(halos.clone()));
+    std::thread::sleep(Duration::from_millis(700));
+    shot("apparence-2-editeur.png");
+    set(&|s| s.settings = Some(false));
+    std::thread::sleep(Duration::from_millis(300));
+    // Le thème personnel appliqué
+    let mut mine = st.clone();
+    mine.look.custom = Some(0);
+    alice.send(Cmd::SaveSettings(mine.clone()));
+    std::thread::sleep(Duration::from_millis(700));
+    shot("apparence-3-theme-perso.png");
+    // Couleur pour toute l'application
+    let mut col = mine.clone();
+    col.look.mode = LookMode::Couleur;
+    col.look.color = [16, 185, 129];
+    set(&|s| s.appearance = Some(col.clone()));
+    std::thread::sleep(Duration::from_millis(700));
+    shot("apparence-4-couleur.png");
+    set(&|s| s.settings = Some(false));
+    alice.send(Cmd::SaveSettings(col.clone()));
+    std::thread::sleep(Duration::from_millis(700));
+    shot("apparence-5-couleur-app.png");
+    alice.send(Cmd::SaveSettings(base.clone()));
+    std::thread::sleep(Duration::from_millis(400));
+
     set(&|s| s.update = true);
     std::thread::sleep(Duration::from_millis(500));
     shot("9-mise-a-jour.png");
@@ -207,9 +256,6 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
         (Theme::Aurore, "aurore"),
         (Theme::Crepuscule, "crepuscule"),
         (Theme::Abysse, "abysse"),
-        (Theme::Nuit, "nuit"),
-        (Theme::Encre, "encre"),
-        (Theme::Prune, "prune"),
         (Theme::Sable, "sable"),
         (Theme::Foret, "foret"),
         (Theme::Braise, "braise"),

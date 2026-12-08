@@ -32,7 +32,7 @@ use tokio::time::timeout;
 
 use files::{RecvEnd, SendEnd};
 use net::{id_hex, parse_id, Msg};
-pub use store::{HistoryEntry, Settings, Theme};
+pub use store::{Halo, HaloTheme, HistoryEntry, Look, LookMode, Settings, Theme};
 use store::{Account, Friend, Invite, RequestIn, RequestOut, SavedIn, SavedOut, SavedSession, State};
 
 /// Durée de « Rester connecté ».

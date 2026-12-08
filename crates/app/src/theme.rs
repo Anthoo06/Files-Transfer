@@ -1,8 +1,6 @@
 //! Thème visuel : fond noir, lueurs colorées douces, une seule couleur d'accent,
-//! bordures fines et texte blanc / gris. Quatorze ambiances : Horizon (par défaut),
-//! Aurore, Crépuscule, Abysse, puis des variantes sans lueur (Nuit, Encre, Prune),
-//! à lueur discrète (Sable), petite (Braise), nombreuses (Constellation), en bandes
-//! (Néon) ou en nuages (Forêt, Lagon, Galaxie).
+//! bordures fines et texte blanc / gris. Deux apparences : des halos (onze thèmes
+//! prêts, ou les halos posés par l'utilisateur) ou une couleur pour toute l'application.
 //!
 //! egui ne sait pas flouter : les lueurs sont des maillages elliptiques dont la
 //! transparence décroît en douceur du centre vers le bord.
@@ -14,7 +12,7 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Pos2, Rect, Response, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle, Ui,
     Vec2,
 };
-use tf_core::Theme;
+use tf_core::{Halo, Look, LookMode, Theme};
 
 /// Police des titres et boutons (Segoe UI Semibold).
 pub fn title_font(size: f32) -> FontId {
@@ -35,9 +33,83 @@ fn g(x: f32, y: f32, w: f32, h: f32, (r, gr, b): (u8, u8, u8), a: f32) -> Glow {
     Glow { x, y, w, h, color: Color32::from_rgba_unmultiplied(r, gr, b, (a * 255.0) as u8) }
 }
 
+/// Ce qui est peint derrière l'interface : la couleur du fond et ses halos
+/// (écran de connexion et écran principal).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Scene {
+    pub bg: Color32,
+    pub login: Vec<Glow>,
+    pub main: Vec<Glow>,
+}
+
+/// Palette et fond correspondant aux réglages d'apparence.
+pub fn resolve(theme: Theme, look: &Look) -> (Palette, Scene) {
+    match look.mode {
+        LookMode::Couleur => {
+            let c = c3(look.color);
+            // Fond : la couleur très assombrie ; boutons : la couleur, éclaircie si trop sombre
+            let bg = dark_enough(mix(Color32::BLACK, c, 0.13));
+            (Palette::make(readable(c), bg), Scene { bg, login: vec![], main: vec![] })
+        }
+        LookMode::Halos => match look.custom_theme() {
+            Some(t) => custom_scene(&t.halos),
+            None => preset(theme),
+        },
+    }
+}
+
+/// Palette et fond d'un thème de halos personnel.
+pub fn custom_scene(halos: &[Halo]) -> (Palette, Scene) {
+    let glows: Vec<Glow> = halos.iter().map(|h| halo_glow(h)).collect();
+    // Accent : la couleur du plus grand halo
+    let accent = halos.iter().max_by(|a, b| a.size.total_cmp(&b.size)).map_or(Color32::from_rgb(103, 232, 249), |h| readable(c3(h.color)));
+    (Palette::make(accent, Color32::BLACK), Scene { bg: Color32::BLACK, login: glows.clone(), main: glows })
+}
+
+/// Lueur dessinée pour un halo posé par l'utilisateur.
+pub fn halo_glow(h: &Halo) -> Glow {
+    let [r, gr, b] = h.color;
+    g(h.x, h.y, h.size, h.size, (r, gr, b), 0.42)
+}
+
+/// Palette et fond d'un thème prêt.
+pub fn preset(theme: Theme) -> (Palette, Scene) {
+    let p = Palette::of(theme);
+    (p, Scene { bg: p.bg, login: preset_glows(theme, true), main: preset_glows(theme, false) })
+}
+
+/// Halos d'un thème prêt, convertis pour l'éditeur (point de départ d'un thème personnel).
+pub fn preset_halos(theme: Theme) -> Vec<Halo> {
+    preset_glows(theme, false)
+        .iter()
+        .map(|gl| {
+            let [r, gr, b, _] = gl.color.to_srgba_unmultiplied();
+            Halo { x: gl.x.clamp(0.0, 1.0), y: gl.y.clamp(0.0, 1.0), size: gl.w.max(gl.h).min(HALO_MAX), color: [r, gr, b] }
+        })
+        .collect()
+}
+
+/// Taille des halos (pixels pour 620 px de haut).
+pub const HALO_MIN: f32 = 80.0;
+pub const HALO_MAX: f32 = 1200.0;
+
+fn c3([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+/// Couleur assez claire pour un bouton sur fond sombre (éclaircie si besoin, teinte gardée).
+pub fn readable(c: Color32) -> Color32 {
+    let mut out = c;
+    let mut t = 0.0;
+    while luminance(out) < 0.42 && t < 1.0 {
+        t += 0.05;
+        out = mix(c, Color32::WHITE, t);
+    }
+    out
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Palette {
-    pub theme: Theme,
     pub bg: Color32,
     pub surface: Color32,
     pub field: Color32,
@@ -53,6 +125,7 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// Palette d'un thème prêt.
     pub fn of(theme: Theme) -> Palette {
         let rgb = |r, g, b| Color32::from_rgb(r, g, b);
         // Couleur d'accent et couleur du fond
@@ -61,21 +134,23 @@ impl Palette {
             Theme::Aurore => (rgb(94, 234, 212), Color32::BLACK),
             Theme::Crepuscule => (rgb(253, 186, 116), Color32::BLACK),
             Theme::Abysse => (rgb(96, 165, 250), Color32::BLACK),
-            Theme::Nuit => (rgb(226, 232, 240), Color32::BLACK),
-            Theme::Encre => (rgb(125, 211, 252), rgb(7, 11, 26)),
-            Theme::Prune => (rgb(244, 114, 182), rgb(19, 7, 22)),
             Theme::Sable => (rgb(232, 194, 140), rgb(20, 15, 9)),
             Theme::Foret => (rgb(134, 239, 172), rgb(3, 11, 7)),
-            Theme::Braise => (rgb(251, 113, 133), Color32::BLACK),
+            Theme::Braise => (rgb(253, 164, 107), Color32::BLACK),
             Theme::Constellation => (rgb(196, 181, 253), rgb(3, 3, 9)),
             Theme::Neon => (rgb(232, 121, 249), Color32::BLACK),
             Theme::Lagon => (rgb(45, 212, 191), rgb(2, 12, 16)),
             Theme::Galaxie => (rgb(167, 139, 250), rgb(5, 3, 12)),
         };
+        Palette::make(accent, bg)
+    }
+
+    /// Palette à partir d'une couleur d'accent et d'une couleur de fond.
+    pub fn make(accent: Color32, bg: Color32) -> Palette {
+        let rgb = |r, g, b| Color32::from_rgb(r, g, b);
         // Fenêtres et champs : un peu plus clairs que le fond, de la même teinte
         let lift = |t: f32| if bg == Color32::BLACK { None } else { Some(mix(bg, Color32::WHITE, t)) };
         Palette {
-            theme,
             bg,
             surface: lift(0.045).unwrap_or(rgb(12, 12, 14)),
             field: lift(0.06).unwrap_or(rgb(14, 14, 17)),
@@ -84,21 +159,24 @@ impl Palette {
             text: Color32::from_rgb(244, 244, 245),
             muted: Color32::from_rgb(161, 161, 170),
             accent,
-            on_accent: Color32::from_rgb(9, 9, 11),
+            // Accent choisi sombre : texte blanc sur les boutons, sinon illisible
+            on_accent: if luminance(accent) < 0.35 { Color32::WHITE } else { Color32::from_rgb(9, 9, 11) },
             danger: Color32::from_rgb(248, 113, 113),
             warn: Color32::from_rgb(252, 211, 77),
         }
     }
+}
 
-    /// Lueurs de l'écran de connexion (`login`) ou de l'écran principal.
-    pub fn glows(&self, login: bool) -> Vec<Glow> {
+/// Lueurs d'un thème prêt, sur l'écran de connexion (`login`) ou l'écran principal.
+pub fn preset_glows(theme: Theme, login: bool) -> Vec<Glow> {
+    {
         const CYAN: (u8, u8, u8) = (34, 211, 238);
         const TEAL: (u8, u8, u8) = (20, 184, 166);
         const BLUE: (u8, u8, u8) = (59, 130, 246);
         const ORANGE: (u8, u8, u8) = (249, 115, 22);
         const PURPLE: (u8, u8, u8) = (168, 85, 247);
         const DEEP: (u8, u8, u8) = (37, 99, 235);
-        match (self.theme, login) {
+        match (theme, login) {
             (Theme::Horizon, true) => vec![g(0.5, 1.0, 900.0, 240.0, CYAN, 0.55)],
             (Theme::Horizon, false) => vec![g(0.5, 1.0, 1300.0, 200.0, CYAN, 0.30)],
             (Theme::Aurore, true) => vec![g(0.18, 0.08, 420.0, 420.0, TEAL, 0.45), g(0.86, 0.22, 380.0, 380.0, BLUE, 0.40)],
@@ -107,8 +185,6 @@ impl Palette {
             (Theme::Crepuscule, false) => vec![g(0.0, 0.0, 520.0, 460.0, ORANGE, 0.20), g(1.0, 1.0, 620.0, 500.0, PURPLE, 0.24)],
             (Theme::Abysse, true) => vec![g(0.5, -0.08, 900.0, 620.0, DEEP, 0.38)],
             (Theme::Abysse, false) => vec![g(0.5, -0.14, 1300.0, 620.0, DEEP, 0.22)],
-            // Sans lueur : seule la couleur du fond change
-            (Theme::Nuit | Theme::Encre | Theme::Prune, _) => vec![],
             // Voile doré à peine visible, très large
             (Theme::Sable, _) => vec![g(0.5, -0.25, 1800.0, 560.0, (217, 119, 6), 0.13)],
             // Une grande lueur verte, une petite en face
@@ -153,9 +229,6 @@ pub fn theme_name(t: Theme) -> &'static str {
         Theme::Aurore => "Aurore",
         Theme::Crepuscule => "Crépuscule",
         Theme::Abysse => "Abysse",
-        Theme::Nuit => "Nuit",
-        Theme::Encre => "Encre",
-        Theme::Prune => "Prune",
         Theme::Sable => "Sable",
         Theme::Foret => "Forêt",
         Theme::Braise => "Braise",
@@ -166,14 +239,11 @@ pub fn theme_name(t: Theme) -> &'static str {
     }
 }
 
-pub const THEMES: [Theme; 14] = [
+pub const THEMES: [Theme; 11] = [
     Theme::Horizon,
     Theme::Aurore,
     Theme::Crepuscule,
     Theme::Abysse,
-    Theme::Nuit,
-    Theme::Encre,
-    Theme::Prune,
     Theme::Sable,
     Theme::Foret,
     Theme::Braise,
@@ -277,6 +347,22 @@ pub fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
+/// Luminance perçue (0 noir, 1 blanc).
+pub fn luminance(c: Color32) -> f32 {
+    (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
+}
+
+/// Couleur de fond assez sombre pour du texte blanc (assombrie si besoin, teinte gardée).
+pub fn dark_enough(c: Color32) -> Color32 {
+    const MAX: f32 = 0.16;
+    let l = luminance(c);
+    if l <= MAX {
+        c
+    } else {
+        mix(c, Color32::BLACK, 1.0 - MAX / l)
+    }
+}
+
 /// Mélange de deux couleurs opaques (t = part de `b`).
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -324,18 +410,18 @@ pub fn glow(center: Pos2, radius: Vec2, color: Color32) -> Shape {
     Shape::mesh(mesh)
 }
 
-/// Fond de la fenêtre : noir et lueurs du thème.
-pub fn paint_background(ui: &Ui, p: &Palette, login: bool) {
-    paint_scene(ui.painter(), ui.max_rect(), p, login);
+/// Fond de la fenêtre : couleur et lueurs de l'apparence choisie.
+pub fn paint_background(ui: &Ui, scene: &Scene, login: bool) {
+    paint_scene(ui.painter(), ui.max_rect(), scene, login);
 }
 
-/// Fond et lueurs d'un thème dans `rect` (la fenêtre, ou un aperçu miniature).
-pub fn paint_scene(painter: &egui::Painter, rect: Rect, p: &Palette, login: bool) {
-    painter.rect_filled(rect, 0.0, p.bg);
+/// Fond et lueurs dans `rect` (la fenêtre, ou un aperçu miniature).
+pub fn paint_scene(painter: &egui::Painter, rect: Rect, scene: &Scene, login: bool) {
+    painter.rect_filled(rect, 0.0, scene.bg);
     let scale = rect.height() / 620.0;
     // L'écran principal est couvert de cartes : ses lueurs sont un peu renforcées.
     let boost = if login { 1.0 } else { 1.4 };
-    for gl in p.glows(login) {
+    for gl in if login { &scene.login } else { &scene.main } {
         let c = pos2(rect.left() + rect.width() * gl.x, rect.top() + rect.height() * gl.y);
         let [r, gr, b, a] = gl.color.to_srgba_unmultiplied();
         let color = Color32::from_rgba_unmultiplied(r, gr, b, (a as f32 * boost).min(255.0) as u8);

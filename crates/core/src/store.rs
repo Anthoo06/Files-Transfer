@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub enum Theme {
     /// Ligne de lumière cyan en bas (par défaut). Les anciens thèmes y sont ramenés.
     #[default]
-    #[serde(alias = "System", alias = "Dark", alias = "Light")]
+    #[serde(alias = "System", alias = "Dark", alias = "Light", alias = "Nuit", alias = "Encre", alias = "Prune")]
     Horizon,
     /// Deux lueurs turquoise et bleue en haut
     Aurore,
@@ -20,12 +20,6 @@ pub enum Theme {
     Crepuscule,
     /// Large lueur bleue venue du haut
     Abysse,
-    /// Noir pur, sans lueur
-    Nuit,
-    /// Bleu nuit uni, sans lueur
-    Encre,
-    /// Prune sombre unie, sans lueur
-    Prune,
     /// Fond chaud, voile doré très léger en haut
     Sable,
     /// Vert profond venu du coin bas gauche
@@ -60,6 +54,68 @@ pub struct Settings {
     pub notifications: bool,
     /// Lancer l'application à l'ouverture de la session Windows
     pub start_with_windows: bool,
+    /// Apparence : halos (prêts ou personnels) ou une couleur pour toute l'application
+    pub look: Look,
+}
+
+/// Les deux façons d'habiller l'application.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LookMode {
+    /// Fond noir et halos lumineux (thème prêt ou personnel)
+    #[default]
+    Halos,
+    /// Une seule couleur, qui teinte le fond et les boutons
+    Couleur,
+}
+
+/// Un halo posé par l'utilisateur : position en fraction de la fenêtre,
+/// taille en pixels (pour une fenêtre de 620 px de haut), couleur RVB.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct Halo {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub color: [u8; 3],
+}
+
+impl Default for Halo {
+    fn default() -> Self {
+        Halo { x: 0.5, y: 0.5, size: 420.0, color: [34, 211, 238] }
+    }
+}
+
+/// Thème de halos créé par l'utilisateur.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct HaloTheme {
+    pub name: String,
+    pub halos: Vec<Halo>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Look {
+    pub mode: LookMode,
+    /// Thème personnel choisi (index dans `saved`) ; sinon le thème prêt `Settings::theme`
+    pub custom: Option<usize>,
+    /// Thèmes de halos enregistrés par l'utilisateur
+    pub saved: Vec<HaloTheme>,
+    /// Couleur de l'application (mode Couleur)
+    pub color: [u8; 3],
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look { mode: LookMode::Halos, custom: None, saved: Vec::new(), color: [96, 165, 250] }
+    }
+}
+
+impl Look {
+    /// Le thème personnel choisi, s'il existe encore.
+    pub fn custom_theme(&self) -> Option<&HaloTheme> {
+        self.custom.and_then(|i| self.saved.get(i))
+    }
 }
 
 impl Default for Settings {
@@ -80,6 +136,7 @@ impl Default for Settings {
             local_only: false,
             notifications: true,
             start_with_windows: false,
+            look: Look::default(),
         }
     }
 }

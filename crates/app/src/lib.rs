@@ -13,8 +13,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Layout, Pos2, RichText, Sense, Stroke, StrokeKind, UiBuilder};
-use tf_core::{fmt_duration, fmt_size, Cmd, ConnState, Core, Dir, FriendView, KeyStatus, Me, RequestView, Settings, Status, Theme, TransferView};
-use theme::{title_font, with_alpha, Palette};
+use tf_core::{fmt_duration, fmt_size, Cmd, ConnState, Core, Dir, FriendView, Halo, HaloTheme, KeyStatus, LookMode, Me, RequestView, Settings, Status, Theme, TransferView};
+use theme::{title_font, with_alpha, Palette, Scene};
+
+/// Éditeur de halos : l'application s'affiche en image, chaque clic pose un halo.
+struct HaloEditor {
+    halos: Vec<Halo>,
+    /// Halo choisi (sa couleur et sa taille se règlent)
+    selected: Option<usize>,
+    /// Halo déplacé à la souris
+    dragging: Option<usize>,
+    name: String,
+    /// Thème personnel modifié (sinon un nouveau thème est créé)
+    editing: Option<usize>,
+}
 
 const NOTICE_SECS: f32 = 6.0;
 
@@ -132,7 +144,10 @@ struct View {
 pub struct App {
     core: Core,
     p: Palette,
-    applied: Option<Theme>,
+    /// Fond peint derrière l'interface (couleur et halos)
+    scene: Scene,
+    /// Style egui déjà réglé pour `p`
+    styled: bool,
     // Connexion
     user: String,
     pass: String,
@@ -155,6 +170,10 @@ pub struct App {
     pwd_old: String,
     pwd_new: String,
     pwd_new2: String,
+    /// Onglet affiché : 0 Général, 1 Apparence, 2 Compte
+    settings_tab: usize,
+    /// Éditeur de halos ouvert (depuis Paramètres › Apparence)
+    editor: Option<HaloEditor>,
     updates: Option<update::Updater>,
     // Historique
     history_open: bool,
@@ -194,7 +213,8 @@ impl App {
             updates,
             core,
             p: Palette::of(Theme::Horizon),
-            applied: None,
+            scene: theme::preset(Theme::Horizon).1,
+            styled: false,
             user: String::new(),
             pass: String::new(),
             pass2: String::new(),
@@ -212,6 +232,8 @@ impl App {
             pwd_old: String::new(),
             pwd_new: String::new(),
             pwd_new2: String::new(),
+            settings_tab: 0,
+            editor: None,
             revealed: Vec::new(),
             history_open: false,
             history_filter: String::new(),
@@ -269,12 +291,30 @@ impl App {
     }
 
     /// Applique la palette du thème si elle a changé.
-    fn apply_theme(&mut self, ctx: &egui::Context, theme: Theme) {
-        if self.applied != Some(theme) {
-            self.p = Palette::of(theme);
-            theme::apply_style(ctx, &self.p);
-            self.applied = Some(theme);
+    fn apply_theme(&mut self, ctx: &egui::Context, (p, scene): (Palette, Scene)) {
+        if !self.styled || p != self.p {
+            theme::apply_style(ctx, &p);
+            self.styled = true;
         }
+        self.p = p;
+        self.scene = scene;
+    }
+
+    /// Démo : ouvre Paramètres › Apparence avec ces réglages.
+    #[doc(hidden)]
+    pub fn demo_appearance(&mut self, settings: Settings) {
+        self.settings_open = true;
+        self.settings_tab = 1;
+        self.draft = Some(settings);
+        self.editor = None;
+    }
+
+    /// Démo : ouvre l'éditeur de halos avec ces halos (le premier choisi).
+    #[doc(hidden)]
+    pub fn demo_editor(&mut self, halos: Vec<Halo>) {
+        self.settings_open = true;
+        self.settings_tab = 1;
+        self.editor = Some(HaloEditor { selected: (!halos.is_empty()).then_some(0), halos, dragging: None, name: "Mon thème".into(), editing: None });
     }
 
     /// Sélectionne un ami (utilisé par la démo).
@@ -297,6 +337,9 @@ impl App {
 
     pub fn open_settings(&mut self, open: bool) {
         self.settings_open = open;
+        if !open {
+            self.editor = None;
+        }
     }
 
     pub fn core(&self) -> &Core {
@@ -357,9 +400,16 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let v = self.snapshot();
         // Pendant le réglage, le thème choisi s'affiche tout de suite (aperçu)
-        let theme = self.draft.as_ref().filter(|_| self.settings_open).map_or(v.settings.theme, |d| d.theme);
-        self.apply_theme(&ctx, theme);
-        theme::paint_background(ui, &self.p, v.me.is_none());
+        // (et dans l'éditeur, les halos en cours de placement)
+        let look = match &self.editor {
+            Some(ed) => theme::custom_scene(&ed.halos),
+            None => {
+                let s = self.draft.as_ref().filter(|_| self.settings_open).unwrap_or(&v.settings);
+                theme::resolve(s.theme, &s.look)
+            }
+        };
+        self.apply_theme(&ctx, look);
+        theme::paint_background(ui, &self.scene, v.me.is_none());
 
         if v.me.is_none() {
             egui::CentralPanel::default().show(ui, |ui| self.login(ui, &v));
@@ -367,10 +417,24 @@ impl eframe::App for App {
             self.main_screen(ui, &v);
         }
 
-        self.settings_window(&ctx, &v);
-        self.history_window(&ctx, &v);
-        self.notices(&ctx, &v);
-        self.update_banner(&ctx);
+        if self.editor.is_some() && v.me.is_some() {
+            // Rien d'autre par-dessus l'image de l'application
+            self.halo_editor(&ctx, &v);
+        } else {
+            self.editor = None;
+            self.settings_window(&ctx, &v);
+            self.history_window(&ctx, &v);
+            // Écran principal : le bandeau de mise à jour est placé sous la barre du haut
+            if v.me.is_none() {
+                self.update_banner(&ctx);
+            }
+            self.notices(&ctx, &v);
+            for (open, id) in [(self.details.is_some(), "fenetre-ami"), (self.history_open, "fenetre-historique"), (self.settings_open, "fenetre-parametres")] {
+                if open {
+                    ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, egui::Id::unique(id)));
+                }
+            }
+        }
         self.close_window(&ctx, &v);
         if let Some(why) = &v.fatal {
             self.fatal_window(&ctx, why);
@@ -502,16 +566,23 @@ impl App {
                         };
                         r.on_hover_text(hint);
                         ui.add_space(4.0);
-                        if icon_button(ui, &p, false, 0, gear_icon).on_hover_text("Paramètres").clicked() {
-                            self.settings_open = true;
+                        // Un seul panneau à la fois : sinon ils s'empilent et se cachent l'un l'autre
+                        if icon_button(ui, &p, self.settings_open, 0, gear_icon).on_hover_text("Paramètres").clicked() {
+                            self.settings_open = !self.settings_open;
+                            self.history_open = false;
+                            self.close_friends();
                         }
                         if icon_button(ui, &p, self.history_open, 0, clock_icon).on_hover_text("Historique").clicked() {
                             self.history_open = !self.history_open;
                             self.confirm_clear_history = false;
+                            self.settings_open = false;
+                            self.close_friends();
                         }
                         let open = self.friends_open;
                         if friends_button(ui, &p, open, v.requests_in.len()).clicked() {
                             self.friends_open = !open;
+                            self.settings_open = false;
+                            self.history_open = false;
                         }
                         // L'état du réseau ne s'affiche que s'il y a un souci
                         if !online || v.conn == ConnState::Connecting {
@@ -522,11 +593,17 @@ impl App {
                 });
             });
         let top = bar.response.rect.bottom();
+        // Nouvelle version : bandeau sous la barre, le contenu descend (rien n'est caché)
+        if self.banner_shown() {
+            egui::Panel::top("bandeau-maj").frame(egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top: 10, bottom: 0 })).show(ui, |ui| {
+                ui.vertical_centered(|ui| self.banner_body(ui));
+            });
+        }
 
         // Fichiers déposés sur la fenêtre : envoyés à l'ami choisi, sinon on demande à qui
         let dropped: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         let hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && self.editor.is_none() {
             self.send_or_ask(v, dropped);
         }
 
@@ -1010,6 +1087,7 @@ impl App {
             .resizable(false)
             .default_width(400.0)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .id(egui::Id::unique("fenetre-ami"))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     theme::avatar(ui, &p, &f.name, 44.0, Some(f.online));
@@ -1111,6 +1189,7 @@ impl App {
             .resizable(false)
             .fixed_size([620.0, 480.0])
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .id(egui::Id::unique("fenetre-historique"))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(theme::field(&mut self.history_filter, "Rechercher un nom ou un ami", &p).desired_width(300.0));
@@ -1198,6 +1277,9 @@ impl App {
         let p = self.p;
         if !self.settings_open {
             self.draft = None;
+            self.pwd_old.clear();
+            self.pwd_new.clear();
+            self.pwd_new2.clear();
             return;
         }
         let draft = self.draft.get_or_insert_with(|| v.settings.clone());
@@ -1212,10 +1294,30 @@ impl App {
             // (Assez large pour les sept miniatures d'ambiance par rangée)
             .default_width(600.0)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .id(egui::Id::unique("fenetre-parametres"))
             .show(ctx, |ui| {
+                // Onglets : chaque page reste courte
+                let tab = &mut self.settings_tab;
+                ui.horizontal(|ui| {
+                    for (i, name) in ["Général", "Apparence", "Compte"].into_iter().enumerate() {
+                        if tab_button(ui, &p, name, *tab == i).clicked() {
+                            *tab = i;
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                let tab = *tab;
                 // Plus haut que la fenêtre (petit écran) : on fait défiler plutôt que de couper
-                let max_h = (ctx.content_rect().height() - 110.0).max(200.0);
+                let max_h = (ctx.content_rect().height() - 190.0).max(200.0);
                 egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                if tab == 1 {
+                    appearance(ui, &p, draft, &mut self.editor);
+                    return;
+                }
+                if tab == 2 {
+                    self_account(ui, &p, v, &mut self.pwd_old, &mut self.pwd_new, &mut self.pwd_new2, &mut pwd, &mut logout, self.updates.as_ref(), self.core.config_dir());
+                    return;
+                }
                 theme::section(ui, &p, "Réception");
                 egui::Grid::new("params").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
                     ui.label(RichText::new("Dossier de réception").color(p.muted));
@@ -1249,78 +1351,15 @@ impl App {
                     ui.add(egui::DragValue::new(&mut draft.invite_hours).range(1..=720).suffix(" h de validité"));
                     ui.end_row();
                 });
-                ui.add_space(6.0);
-                theme::section(ui, &p, "Ambiance");
-                // Aperçus miniatures : un clic l'applique tout de suite (enregistré avec « Enregistrer »)
-                theme_picker(ui, &p, &mut draft.theme);
-                ui.add_space(4.0);
-                let changed = *draft != v.settings;
-                if theme::primary_button(ui, &p, "Enregistrer", changed, None).clicked() {
-                    save = true;
-                }
-
-                if let Some(me) = &v.me {
-                    ui.add_space(10.0);
-                    theme::section(ui, &p, "Mon compte");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&me.name).font(title_font(15.0)));
-                        ui.label(RichText::new(format!("· empreinte {}", me.fingerprint)).small().color(p.muted));
-                    });
-                    ui.horizontal(|ui| {
-                        if theme::ghost_button(ui, &p, "Se déconnecter", p.danger).clicked() {
-                            logout = true;
-                        }
-                    });
-                    egui::CollapsingHeader::new(RichText::new("Changer le mot de passe").color(p.muted)).show(ui, |ui| {
-                        ui.add(theme::field(&mut self.pwd_old, "Mot de passe actuel", &p).password(true));
-                        ui.add(theme::field(&mut self.pwd_new, "Nouveau mot de passe (8 caractères min.)", &p).password(true));
-                        // Saisi deux fois : une faute de frappe rendrait le compte inaccessible
-                        // (le mot de passe ne peut pas être récupéré)
-                        ui.add(theme::field(&mut self.pwd_new2, "Confirmer le nouveau mot de passe", &p).password(true));
-                        let same = self.pwd_new == self.pwd_new2;
-                        let ok = !self.pwd_old.is_empty() && self.pwd_new.chars().count() >= 8 && same;
-                        if theme::primary_button(ui, &p, "Changer le mot de passe", ok, None).clicked() && ok {
-                            pwd = true;
-                        }
-                        if !same && !self.pwd_new2.is_empty() {
-                            ui.colored_label(p.danger, "Les mots de passe ne correspondent pas");
-                        }
-                    });
-
-                    ui.label(RichText::new("Avec « Rester connecté », vous restez connecté 30 jours sur ce PC, même après avoir fermé l'application.").small().color(p.muted));
-                }
-
-                ui.add_space(10.0);
-                theme::section(ui, &p, "Application");
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Version {}", update::VERSION)).color(p.text));
-                    if let Some(u) = &self.updates {
-                        let status = match u.get() {
-                            update::State::Checking => "recherche…".to_string(),
-                            update::State::UpToDate => "à jour".to_string(),
-                            update::State::Available(r) => format!("version {} disponible", r.version),
-                            update::State::Failed { release: None, error } => format!("vérification impossible : {error}"),
-                            _ => String::new(),
-                        };
-                        if !status.is_empty() {
-                            ui.label(RichText::new(format!("· {status}")).small().color(p.muted));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::ghost_button(ui, &p, "Rechercher une mise à jour", p.text).clicked() {
-                                u.check_in_background();
-                            }
-                        });
-                    }
                 });
-                // Rapports de plantage et journal d'erreurs (restent sur ce PC)
-                let reports = tf_core::journal::dir(self.core.config_dir());
-                if reports.exists() {
-                    let r = ui.add(egui::Button::new(RichText::new("Ouvrir le dossier des rapports d'erreur").small().color(p.muted)).frame(false));
-                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        open_path(&reports);
+                // « Enregistrer » sous chaque onglet (sauf Compte : ses actions sont immédiates)
+                if tab != 2 {
+                    ui.add_space(8.0);
+                    let changed = *draft != v.settings;
+                    if theme::primary_button(ui, &p, "Enregistrer", changed, None).clicked() {
+                        save = true;
                     }
                 }
-                });
             });
         if save {
             if let Some(mut d) = self.draft.clone() {
@@ -1372,7 +1411,10 @@ impl App {
         if v.notices.is_empty() {
             return;
         }
-        egui::Area::new(egui::Id::unique("notices")).anchor(Align2::RIGHT_BOTTOM, [-18.0, -18.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+        // Sous les fenêtres ouvertes (paramètres, historique…) : elles restent lisibles
+        // Panneau d'amis ouvert : à sa gauche, pas à moitié caché dessous
+        let dx = if self.friends_open { -(340.0_f32.min(ctx.content_rect().width() - 40.0) + 18.0) } else { -18.0 };
+        egui::Area::new(egui::Id::unique("notices")).anchor(Align2::RIGHT_BOTTOM, [dx, -18.0]).order(egui::Order::Middle).interactable(false).show(ctx, |ui| {
             ui.set_max_width(400.0);
             let skip = v.notices.len().saturating_sub(2);
             for (text, error, age) in v.notices.iter().skip(skip) {
@@ -1415,7 +1457,7 @@ impl App {
             ui.allocate_rect(screen, Sense::click());
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(170));
         });
-        egui::Window::new(RichText::new(if n > 1 { "Des transferts sont en cours" } else { "Un transfert est en cours" }).font(title_font(18.0)))
+        let dialog = egui::Window::new(RichText::new(if n > 1 { "Des transferts sont en cours" } else { "Un transfert est en cours" }).font(title_font(18.0)))
             .id(egui::Id::unique("fenetre-fermeture"))
             .collapsible(false)
             .resizable(false)
@@ -1447,6 +1489,10 @@ impl App {
                     }
                 });
             });
+        // Un clic sur le voile le ferait passer devant la question : elle reste au-dessus
+        if let Some(d) = dialog {
+            ctx.move_to_top(d.response.layer_id);
+        }
     }
 
     /// Le cœur réseau s'est arrêté sur une erreur grave : on le dit clairement et on propose de redémarrer.
@@ -1457,7 +1503,7 @@ impl App {
             ui.allocate_rect(screen, Sense::click());
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(190));
         });
-        egui::Window::new(RichText::new("Un problème est survenu").font(title_font(18.0)))
+        let dialog = egui::Window::new(RichText::new("Un problème est survenu").font(title_font(18.0)))
             .collapsible(false)
             .resizable(false)
             .order(egui::Order::Foreground)
@@ -1480,11 +1526,199 @@ impl App {
                     }
                 });
             });
+        if let Some(d) = dialog {
+            ctx.move_to_top(d.response.layer_id);
+        }
     }
 
-    /// Bandeau en haut de la fenêtre quand une nouvelle version est disponible.
-    fn update_banner(&mut self, ctx: &egui::Context) {
+    /// Éditeur de halos : l'application reste affichée mais ne réagit plus ; un clic pose
+    /// un halo, un clic sur un halo le choisit (couleur, taille), un glisser le déplace.
+    fn halo_editor(&mut self, ctx: &egui::Context, v: &View) {
         let p = self.p;
+        let screen = ctx.content_rect();
+        let Some(ed) = self.editor.as_mut() else { return };
+        let (mut save, mut cancel) = (false, false);
+
+        // Calque qui capte tous les clics : plus rien de l'application n'est cliquable
+        let catcher = egui::Area::new(egui::Id::unique("editeur-halos")).fixed_pos(screen.min).order(egui::Order::Foreground).show(ctx, |ui| {
+            let resp = ui.allocate_rect(screen, Sense::click_and_drag());
+            let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+            if resp.drag_started() {
+                ed.dragging = pointer.and_then(|pos| halo_at(&ed.halos, screen, pos));
+                if ed.dragging.is_some() {
+                    ed.selected = ed.dragging;
+                }
+            }
+            if let (Some(i), Some(pos)) = (ed.dragging, pointer) {
+                if resp.dragged() {
+                    if let Some(h) = ed.halos.get_mut(i) {
+                        h.x = ((pos.x - screen.left()) / screen.width()).clamp(0.0, 1.0);
+                        h.y = ((pos.y - screen.top()) / screen.height()).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            if resp.drag_stopped() {
+                ed.dragging = None;
+            }
+            if resp.clicked() {
+                if let Some(pos) = pointer {
+                    match halo_at(&ed.halos, screen, pos) {
+                        Some(i) => ed.selected = Some(i),
+                        None => {
+                            // Nouveau halo : la couleur et la taille du halo choisi
+                            let base = ed.selected.and_then(|i| ed.halos.get(i)).copied().unwrap_or_default();
+                            let x = ((pos.x - screen.left()) / screen.width()).clamp(0.0, 1.0);
+                            let y = ((pos.y - screen.top()) / screen.height()).clamp(0.0, 1.0);
+                            ed.halos.push(Halo { x, y, ..base });
+                            ed.selected = Some(ed.halos.len() - 1);
+                        }
+                    }
+                }
+            }
+            if resp.hovered() {
+                let over = resp.hover_pos().and_then(|pos| halo_at(&ed.halos, screen, pos)).is_some();
+                ui.ctx().set_cursor_icon(if ed.dragging.is_some() {
+                    egui::CursorIcon::Grabbing
+                } else if over {
+                    egui::CursorIcon::Grab
+                } else {
+                    egui::CursorIcon::Crosshair
+                });
+            }
+            // Cadre : on est en train de personnaliser
+            let painter = ui.painter();
+            painter.rect_stroke(screen.shrink(1.0), 0.0, Stroke::new(2.0, with_alpha(p.accent, 160)), StrokeKind::Inside);
+            let scale = screen.height() / 620.0;
+            for (i, h) in ed.halos.iter().enumerate() {
+                let c = halo_pos(h, screen);
+                let sel = ed.selected == Some(i);
+                if sel {
+                    // Étendue du halo
+                    painter.circle_stroke(c, h.size * 0.58 * scale, Stroke::new(1.0, Color32::from_white_alpha(60)));
+                }
+                let r = if sel { 9.0 } else { 7.0 };
+                painter.circle_filled(c, r + 2.0, Color32::from_black_alpha(140));
+                painter.circle_filled(c, r, rgb(h.color));
+                painter.circle_stroke(c, r, Stroke::new(2.0, Color32::WHITE));
+                if sel {
+                    painter.circle_stroke(c, r + 5.0, Stroke::new(1.5, Color32::WHITE));
+                }
+            }
+        });
+        ctx.move_to_top(catcher.response.layer_id);
+
+        // Outils : au-dessus du calque, déplaçables par leur titre
+        let editing = ed.editing.is_some();
+        let tools = egui::Window::new(RichText::new("Personnaliser les halos").font(title_font(16.0)))
+            .id(egui::Id::unique("outils-halos"))
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .default_pos(pos2(screen.right() - 290.0, screen.top() + 70.0))
+            .default_width(250.0)
+            .show(ctx, |ui| {
+                ui.set_width(250.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.add(egui::Label::new(RichText::new("Cliquez sur l'application pour poser un halo. Cliquez sur un halo pour le choisir, faites-le glisser pour le déplacer.").small().color(p.muted)).wrap());
+                ui.add_space(4.0);
+                match ed.selected.filter(|&i| i < ed.halos.len()) {
+                    Some(i) => {
+                        theme::section(ui, &p, "Halo choisi");
+                        ui.spacing_mut().slider_width = 150.0;
+                        let h = &mut ed.halos[i];
+                        let mut c = rgb(h.color);
+                        if egui::widgets::color_picker::color_picker_color32(ui, &mut c, egui::widgets::color_picker::Alpha::Opaque) {
+                            h.color = [c.r(), c.g(), c.b()];
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().slider_width = 170.0;
+                            ui.label(RichText::new("Taille").color(p.muted));
+                            ui.add(egui::Slider::new(&mut h.size, theme::HALO_MIN..=theme::HALO_MAX).show_value(false));
+                        });
+                        if theme::ghost_button(ui, &p, "Supprimer ce halo", p.danger).clicked() {
+                            ed.halos.remove(i);
+                            ed.selected = None;
+                        }
+                    }
+                    None => {
+                        let n = ed.halos.len();
+                        let text = match n {
+                            0 => "Aucun halo pour l'instant.".to_string(),
+                            1 => "1 halo. Cliquez dessus pour changer sa couleur.".to_string(),
+                            _ => format!("{n} halos. Cliquez sur l'un d'eux pour changer sa couleur."),
+                        };
+                        ui.label(RichText::new(text).color(p.text));
+                    }
+                }
+                ui.add_space(6.0);
+                theme::section(ui, &p, "Thème");
+                ui.add(theme::field(&mut ed.name, "Nom du thème", &p).desired_width(f32::INFINITY));
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let ok = !ed.halos.is_empty() && !ed.name.trim().is_empty();
+                    if theme::primary_button(ui, &p, if editing { "Enregistrer" } else { "Enregistrer le thème" }, ok, None).clicked() && ok {
+                        save = true;
+                    }
+                    if theme::ghost_button(ui, &p, "Annuler", p.text).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if let Some(t) = &tools {
+            ctx.move_to_top(t.response.layer_id);
+        }
+
+        if save {
+            let Some(ed) = self.editor.take() else { return };
+            let theme = HaloTheme { name: ed.name.trim().chars().take(40).collect(), halos: ed.halos };
+            // Liste de départ : celle en cours de réglage (un thème a pu être supprimé)
+            let mut saved = self.draft.as_ref().map_or_else(|| v.settings.look.saved.clone(), |d| d.look.saved.clone());
+            let idx = match ed.editing {
+                Some(i) if i < saved.len() => {
+                    saved[i] = theme;
+                    i
+                }
+                _ => {
+                    saved.push(theme);
+                    saved.len() - 1
+                }
+            };
+            // Enregistré tout de suite (le reste des paramètres en cours de réglage ne l'est pas)
+            let mut s = v.settings.clone();
+            s.look.saved = saved.clone();
+            s.look.mode = LookMode::Halos;
+            s.look.custom = Some(idx);
+            self.core.send(Cmd::SaveSettings(s));
+            if let Some(d) = &mut self.draft {
+                d.look.saved = saved;
+                d.look.mode = LookMode::Halos;
+                d.look.custom = Some(idx);
+            }
+        } else if cancel {
+            self.editor = None;
+        }
+    }
+
+    /// Un bandeau de mise à jour est-il à afficher ?
+    fn banner_shown(&self) -> bool {
+        self.updates.as_ref().is_some_and(|u| {
+            matches!(u.get(), update::State::Available(_) | update::State::Downloading { .. } | update::State::Installed | update::State::Failed { release: Some(_), .. })
+        })
+    }
+
+    /// Bandeau flottant (écran de connexion, où il ne cache rien).
+    fn update_banner(&mut self, ctx: &egui::Context) {
+        if !self.banner_shown() {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("mise-a-jour")).anchor(Align2::CENTER_TOP, [0.0, 12.0]).order(egui::Order::Foreground).show(ctx, |ui| self.banner_body(ui));
+    }
+
+    /// Bandeau quand une nouvelle version est disponible. Sur l'écran principal, il prend
+    /// sa place sous la barre du haut (le contenu descend au lieu d'être caché).
+    fn banner_body(&mut self, ui: &mut egui::Ui) {
+        let p = self.p;
+        let ctx = ui.ctx().clone();
         let Some(u) = self.updates.clone() else { return };
         let state = u.get();
         let (title, sub, release) = match &state {
@@ -1503,7 +1737,7 @@ impl App {
             update::State::Failed { release: Some(r), error } => ("La mise à jour n'a pas pu s'installer".to_string(), error.clone(), Some(r.clone())),
             _ => return,
         };
-        egui::Area::new(egui::Id::unique("mise-a-jour")).anchor(Align2::CENTER_TOP, [0.0, 12.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+        {
             let frame = egui::Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0, with_alpha(p.accent, 130)))
@@ -1511,18 +1745,21 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(16, 12))
                 .shadow(egui::Shadow { offset: [0, 10], blur: 34, spread: 0, color: with_alpha(p.accent, 40) });
             frame.show(ui, |ui| {
-                ui.set_width(540.0);
+                ui.set_width(540.0_f32.min(ui.available_width()));
                 ui.horizontal(|ui| {
                     // Flèche vers le bas dans un rond lumineux
                     let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                     ui.painter().add(theme::glow(r.center(), vec2(22.0, 22.0), with_alpha(p.accent, 60)));
                     ui.painter().circle_stroke(r.center(), 15.5, Stroke::new(1.0, with_alpha(p.accent, 160)));
                     ui.painter().text(r.center(), Align2::CENTER_CENTER, "↓", title_font(16.0), p.accent);
+                    // Place laissée aux boutons de droite : le texte va à la ligne avant eux
+                    let room = (ui.available_width() - 270.0).max(120.0);
                     ui.vertical(|ui| {
+                        ui.set_max_width(room);
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new(&title).font(title_font(15.0)));
+                        ui.add(egui::Label::new(RichText::new(&title).font(title_font(15.0))).wrap());
                         if !sub.is_empty() {
-                            ui.label(RichText::new(&sub).small().color(if matches!(state, update::State::Failed { .. }) { p.danger } else { p.muted }));
+                            ui.add(egui::Label::new(RichText::new(&sub).small().color(if matches!(state, update::State::Failed { .. }) { p.danger } else { p.muted })).wrap());
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &state {
@@ -1571,7 +1808,7 @@ impl App {
                     }
                 }
             });
-        });
+        }
     }
 }
 
@@ -1590,41 +1827,277 @@ fn centered(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut eg
     add(&mut child);
 }
 
-/// Choix de l'ambiance : une miniature de chaque fond (avec ses lueurs) et son nom,
-/// sur deux rangées ; la sélection est entourée de sa couleur d'accent.
-fn theme_picker(ui: &mut egui::Ui, p: &Palette, current: &mut Theme) {
-    const PER_ROW: usize = 7;
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Onglet « Apparence » : des halos (thèmes prêts ou personnels) ou une couleur pour toute l'application.
+fn appearance(ui: &mut egui::Ui, p: &Palette, s: &mut Settings, editor: &mut Option<HaloEditor>) {
+    theme::section(ui, p, "Apparence");
+    let gap = 12.0;
+    let w = ((ui.available_width() - gap) / 2.0).floor();
+    let (hp, hs) = match s.look.custom_theme() {
+        Some(t) => theme::custom_scene(&t.halos),
+        None => theme::preset(s.theme),
+    };
+    let (cp, cs) = theme::resolve(s.theme, &tf_core::Look { mode: LookMode::Couleur, ..s.look.clone() });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        if mode_card(ui, p, w, &hs, hp.accent, "Halos lumineux", "Des lueurs sur fond noir", s.look.mode == LookMode::Halos).clicked() {
+            s.look.mode = LookMode::Halos;
+        }
+        if mode_card(ui, p, w, &cs, cp.accent, "Couleur", "Une couleur pour toute l'application", s.look.mode == LookMode::Couleur).clicked() {
+            s.look.mode = LookMode::Couleur;
+        }
+    });
+    ui.add_space(14.0);
+
+    if s.look.mode == LookMode::Couleur {
+        theme::section(ui, p, "Couleur de l'application");
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().slider_width = 170.0;
+            let mut c = rgb(s.look.color);
+            if egui::widgets::color_picker::color_picker_color32(ui, &mut c, egui::widgets::color_picker::Alpha::Opaque) {
+                s.look.color = [c.r(), c.g(), c.b()];
+            }
+            ui.add_space(12.0);
+            ui.add(egui::Label::new(RichText::new("Le fond et les boutons prennent cette couleur. Une couleur sombre est éclaircie sur les boutons pour rester lisible.").small().color(p.muted)).wrap());
+        });
+        return;
+    }
+
+    // Thèmes prêts, puis ceux de l'utilisateur, puis « Personnaliser »
+    theme::section(ui, p, "Thèmes");
+    const PER_ROW: usize = 6;
     let gap = 8.0;
     let w = ((ui.available_width() - gap * (PER_ROW as f32 - 1.0)) / PER_ROW as f32).floor();
-    let (tile, label_h) = (vec2(w, w * 0.62), 18.0);
-    for row in theme::THEMES.chunks(PER_ROW) {
+    #[derive(Clone, Copy)]
+    enum Tile {
+        Preset(Theme),
+        Mine(usize),
+        New,
+    }
+    let tiles: Vec<Tile> = theme::THEMES.iter().map(|&t| Tile::Preset(t)).chain((0..s.look.saved.len()).map(Tile::Mine)).chain([Tile::New]).collect();
+    let mut open_editor = false;
+    for row in tiles.chunks(PER_ROW) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for &t in row {
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, tile.y + label_h), Sense::click());
-                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(theme::theme_name(t));
-                if resp.clicked() {
-                    *current = t;
-                }
-                let tp = Palette::of(t);
-                let r = egui::Rect::from_min_size(rect.min, tile);
-                // Le fond et ses lueurs, découpés à la miniature
-                theme::paint_scene(&ui.painter_at(r.shrink(1.0)), r.shrink(1.0), &tp, false);
-                let selected = *current == t;
-                let stroke = if selected {
-                    Stroke::new(2.0, tp.accent)
-                } else if resp.hovered() {
-                    Stroke::new(1.0, p.line_strong)
-                } else {
-                    Stroke::new(1.0, p.line)
+            for &tile in row {
+                let clicked = match tile {
+                    Tile::Preset(t) => {
+                        let (tp, ts) = theme::preset(t);
+                        scene_tile(ui, p, w, &ts, tp.accent, theme::theme_name(t), s.look.custom.is_none() && s.theme == t).clicked()
+                    }
+                    Tile::Mine(i) => {
+                        let (tp, ts) = theme::custom_scene(&s.look.saved[i].halos);
+                        scene_tile(ui, p, w, &ts, tp.accent, &s.look.saved[i].name, s.look.custom == Some(i)).clicked()
+                    }
+                    Tile::New => new_tile(ui, p, w).clicked(),
                 };
-                ui.painter().rect_stroke(r, 8.0, stroke, StrokeKind::Inside);
-                // Pastille de la couleur d'accent
-                ui.painter().circle_filled(r.right_bottom() - vec2(9.0, 9.0), 4.0, tp.accent);
-                let color = if selected { p.text } else { p.muted };
-                ui.painter().text(pos2(r.center().x, r.bottom() + 9.0), Align2::CENTER_CENTER, theme::theme_name(t), egui::FontId::proportional(11.5), color);
+                if clicked {
+                    match tile {
+                        Tile::Preset(t) => {
+                            s.theme = t;
+                            s.look.custom = None;
+                        }
+                        Tile::Mine(i) => s.look.custom = Some(i),
+                        Tile::New => open_editor = true,
+                    }
+                }
             }
         });
+    }
+    ui.add_space(4.0);
+    if let Some(i) = s.look.custom.filter(|&i| i < s.look.saved.len()) {
+        ui.horizontal(|ui| {
+            if theme::ghost_button(ui, p, "Modifier ce thème", p.text).clicked() {
+                let t = &s.look.saved[i];
+                *editor = Some(HaloEditor { halos: t.halos.clone(), selected: None, dragging: None, name: t.name.clone(), editing: Some(i) });
+            }
+            if theme::ghost_button(ui, p, "Supprimer ce thème", p.danger).clicked() {
+                s.look.saved.remove(i);
+                s.look.custom = None;
+            }
+        });
+    } else {
+        ui.label(RichText::new("« Personnaliser » : posez vos propres halos sur l'application et enregistrez-les comme un nouveau thème.").small().color(p.muted));
+    }
+    if open_editor {
+        // Point de départ : les halos du thème choisi
+        let halos = match s.look.custom_theme() {
+            Some(t) => t.halos.clone(),
+            None => theme::preset_halos(s.theme),
+        };
+        let name = format!("Mon thème {}", s.look.saved.len() + 1);
+        *editor = Some(HaloEditor { halos, selected: None, dragging: None, name, editing: None });
+    }
+}
+
+/// Grand choix « Halos » / « Couleur » : un aperçu, un titre et une ligne d'explication.
+#[allow(clippy::too_many_arguments)]
+fn mode_card(ui: &mut egui::Ui, p: &Palette, w: f32, scene: &Scene, accent: Color32, title: &str, sub: &str, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 132.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let preview = egui::Rect::from_min_size(rect.min, vec2(w, 84.0));
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 12.0, Color32::from_white_alpha(if resp.hovered() { 10 } else { 5 }));
+    theme::paint_scene(&ui.painter_at(preview.shrink(1.0)), preview.shrink(1.0), scene, false);
+    // Un bouton factice : la couleur des boutons
+    let b = egui::Rect::from_center_size(preview.center(), vec2(64.0, 20.0));
+    painter.rect_filled(b, 6.0, accent);
+    let stroke = if selected { Stroke::new(2.0, accent) } else { Stroke::new(1.0, if resp.hovered() { p.line_strong } else { p.line }) };
+    painter.rect_stroke(rect, 12.0, stroke, StrokeKind::Inside);
+    painter.text(pos2(rect.left() + 14.0, preview.bottom() + 15.0), Align2::LEFT_CENTER, title, title_font(14.5), p.text);
+    painter.text(pos2(rect.left() + 14.0, preview.bottom() + 34.0), Align2::LEFT_CENTER, sub, egui::FontId::proportional(12.0), p.muted);
+    if selected {
+        painter.circle_filled(pos2(rect.right() - 16.0, preview.bottom() + 15.0), 7.0, accent);
+        painter.text(pos2(rect.right() - 16.0, preview.bottom() + 15.0), Align2::CENTER_CENTER, "✔", egui::FontId::proportional(9.0), p.bg);
+    }
+    resp
+}
+
+/// Miniature d'un thème de halos et son nom ; la sélection est entourée de sa couleur.
+fn scene_tile(ui: &mut egui::Ui, p: &Palette, w: f32, scene: &Scene, accent: Color32, name: &str, selected: bool) -> egui::Response {
+    let tile = vec2(w, (w * 0.62).round());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, tile.y + 18.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name);
+    let r = egui::Rect::from_min_size(rect.min, tile);
+    theme::paint_scene(&ui.painter_at(r.shrink(1.0)), r.shrink(1.0), scene, false);
+    let stroke = if selected {
+        Stroke::new(2.0, accent)
+    } else if resp.hovered() {
+        Stroke::new(1.0, p.line_strong)
+    } else {
+        Stroke::new(1.0, p.line)
+    };
+    ui.painter().rect_stroke(r, 8.0, stroke, StrokeKind::Inside);
+    // Nom (coupé à la largeur de la miniature)
+    let color = if selected { p.text } else { p.muted };
+    ui.painter_at(rect).text(pos2(r.center().x, r.bottom() + 9.0), Align2::CENTER_CENTER, name, egui::FontId::proportional(11.5), color);
+    resp
+}
+
+/// Dernière case : créer un thème de halos.
+fn new_tile(ui: &mut egui::Ui, p: &Palette, w: f32) -> egui::Response {
+    let tile = vec2(w, (w * 0.62).round());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, tile.y + 18.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let r = egui::Rect::from_min_size(rect.min, tile).shrink(1.0);
+    let color = if resp.hovered() { p.accent } else { p.line_strong };
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    for c in corners.windows(2) {
+        ui.painter().extend(egui::Shape::dashed_line(&[c[0], c[1]], Stroke::new(1.0, color), 4.0, 4.0));
+    }
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, "+", title_font(22.0), if resp.hovered() { p.accent } else { p.muted });
+    ui.painter().text(pos2(r.center().x, r.bottom() + 10.0), Align2::CENTER_CENTER, "Personnaliser", egui::FontId::proportional(11.5), p.text);
+    resp
+}
+
+/// Halo sous le pointeur (sa poignée), le plus proche s'il y en a plusieurs.
+fn halo_at(halos: &[Halo], screen: egui::Rect, pos: Pos2) -> Option<usize> {
+    halos
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (i, halo_pos(h, screen).distance(pos)))
+        .filter(|(_, d)| *d < 18.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
+fn halo_pos(h: &Halo, screen: egui::Rect) -> Pos2 {
+    pos2(screen.left() + screen.width() * h.x, screen.top() + screen.height() * h.y)
+}
+
+/// Onglet de la fenêtre des paramètres.
+fn tab_button(ui: &mut egui::Ui, p: &Palette, text: &str, selected: bool) -> egui::Response {
+    let color = if selected { p.text } else { p.muted };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(14.5), color);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(28.0, 14.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 8.0, with_alpha(p.accent, 30));
+        painter.line_segment([rect.left_bottom() + vec2(12.0, -1.5), rect.right_bottom() + vec2(-12.0, -1.5)], Stroke::new(2.0, p.accent));
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 8.0, Color32::from_white_alpha(8));
+    }
+    painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+    resp
+}
+
+/// Onglet « Compte » : compte, mot de passe et application.
+#[allow(clippy::too_many_arguments)]
+fn self_account(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    v: &View,
+    pwd_old: &mut String,
+    pwd_new: &mut String,
+    pwd_new2: &mut String,
+    pwd: &mut bool,
+    logout: &mut bool,
+    updates: Option<&update::Updater>,
+    config_dir: &Path,
+) {
+    if let Some(me) = &v.me {
+        theme::section(ui, p, "Mon compte");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&me.name).font(title_font(15.0)));
+            ui.label(RichText::new(format!("· empreinte {}", me.fingerprint)).small().color(p.muted));
+        });
+        ui.horizontal(|ui| {
+            if theme::ghost_button(ui, p, "Se déconnecter", p.danger).clicked() {
+                *logout = true;
+            }
+        });
+        egui::CollapsingHeader::new(RichText::new("Changer le mot de passe").color(p.muted)).show(ui, |ui| {
+            ui.add(theme::field(pwd_old, "Mot de passe actuel", p).password(true));
+            ui.add(theme::field(pwd_new, "Nouveau mot de passe (8 caractères min.)", p).password(true));
+            // Saisi deux fois : une faute de frappe rendrait le compte inaccessible
+            // (le mot de passe ne peut pas être récupéré)
+            ui.add(theme::field(pwd_new2, "Confirmer le nouveau mot de passe", p).password(true));
+            let same = pwd_new == pwd_new2;
+            let ok = !pwd_old.is_empty() && pwd_new.chars().count() >= 8 && same;
+            if theme::primary_button(ui, p, "Changer le mot de passe", ok, None).clicked() && ok {
+                *pwd = true;
+            }
+            if !same && !pwd_new2.is_empty() {
+                ui.colored_label(p.danger, "Les mots de passe ne correspondent pas");
+            }
+        });
+
+        ui.label(RichText::new("Avec « Rester connecté », vous restez connecté 30 jours sur ce PC, même après avoir fermé l'application.").small().color(p.muted));
+    }
+
+    ui.add_space(10.0);
+    theme::section(ui, p, "Application");
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("Version {}", update::VERSION)).color(p.text));
+        if let Some(u) = updates {
+            let status = match u.get() {
+                update::State::Checking => "recherche…".to_string(),
+                update::State::UpToDate => "à jour".to_string(),
+                update::State::Available(r) => format!("version {} disponible", r.version),
+                update::State::Failed { release: None, error } => format!("vérification impossible : {error}"),
+                _ => String::new(),
+            };
+            if !status.is_empty() {
+                ui.label(RichText::new(format!("· {status}")).small().color(p.muted));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::ghost_button(ui, p, "Rechercher une mise à jour", p.text).clicked() {
+                    u.check_in_background();
+                }
+            });
+        }
+    });
+    // Rapports de plantage et journal d'erreurs (restent sur ce PC)
+    let reports = tf_core::journal::dir(config_dir);
+    if reports.exists() {
+        let r = ui.add(egui::Button::new(RichText::new("Ouvrir le dossier des rapports d'erreur").small().color(p.muted)).frame(false));
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            open_path(&reports);
+        }
     }
 }
 
