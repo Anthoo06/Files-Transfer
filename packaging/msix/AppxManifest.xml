@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Manifeste du paquet Microsoft Store. Les valeurs {{…}} sont remplies par
+  creer-msix.ps1 à partir de store.json (identité donnée par Partner Center)
+  et de la version de Cargo.toml.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap5 rescap">
+
+  <Identity Name="{{NOM}}" Publisher="{{EDITEUR}}" Version="{{VERSION}}" ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Transfert Fichier</DisplayName>
+    <PublisherDisplayName>{{EDITEUR_AFFICHE}}</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="fr-FR" />
+  </Resources>
+
+  <Applications>
+    <Application Id="TransfertFichier" Executable="transfert-fichier.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Transfert Fichier"
+        Description="Envoyez des fichiers et des dossiers directement à vos amis, chiffrés de bout en bout."
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <!-- Lancement à l'ouverture de session : désactivé par défaut, activable dans
+             Paramètres › Applications › Démarrage (la clé Run ne marche pas dans un paquet) -->
+        <uap5:Extension Category="windows.startupTask">
+          <uap5:StartupTask TaskId="TransfertFichierDemarrage" Enabled="false" DisplayName="Transfert Fichier" />
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <!-- Application de bureau classique (Win32) : accès normal aux fichiers et au réseau -->
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

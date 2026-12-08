@@ -54,6 +54,26 @@ jobs:
       - name: Compiler
         run: cargo build --release -p tf-app
 
+      # Paquet Microsoft Store : vérifié à chaque envoi (identité de test), puis
+      # créé avec la vraie identité (store.json) pour chaque version, à déposer
+      # dans Partner Center (le Store le signe lui-même)
+      - name: Paquet Microsoft Store
+        shell: pwsh
+        run: |
+          ./packaging/msix/creer-msix.ps1 -Exe target/release/transfert-fichier.exe -Sortie test.msix -Test
+          $id = Get-Content packaging/msix/store.json -Raw | ConvertFrom-Json
+          if ("${{ github.ref }}".StartsWith('refs/tags/') -and $id.nom) {
+            ./packaging/msix/creer-msix.ps1 -Exe target/release/transfert-fichier.exe -Sortie "transfert-fichier-${{ github.ref_name }}.msix"
+          }
+
+      - name: Paquet Microsoft Store (à déposer dans Partner Center)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: microsoft-store
+          path: transfert-fichier-*.msix
+          if-no-files-found: ignore
+
       - name: Publier la version
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2

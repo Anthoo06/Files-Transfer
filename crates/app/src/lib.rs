@@ -58,7 +58,8 @@ pub fn run() -> eframe::Result {
         return Ok(());
     };
     // Lancement au démarrage : chemin remis à jour (l'application a pu être déplacée)
-    if Settings::load(&config_dir).start_with_windows {
+    // (Version du Store : c'est Windows qui gère le démarrage, via le paquet)
+    if !update::store_install() && Settings::load(&config_dir).start_with_windows {
         let _ = notify::set_autostart(true);
     }
     eframe::run_native(
@@ -195,8 +196,8 @@ pub struct App {
 impl App {
     pub fn new(ctx: &egui::Context, core: Core) -> App {
         theme::install_fonts(ctx);
-        // TF_SANS_MAJ : pas de vérification (démo, tests)
-        let updates = std::env::var_os("TF_SANS_MAJ").is_none().then(|| {
+        // TF_SANS_MAJ : pas de vérification (démo, tests) ; version du Store : il s'en charge
+        let updates = (std::env::var_os("TF_SANS_MAJ").is_none() && !update::store_install()).then(|| {
             let c = ctx.clone();
             update::Updater::start(Arc::new(move || c.request_repaint()))
         });
@@ -1355,7 +1356,17 @@ impl App {
                     ui.end_row();
 
                     ui.label("");
-                    ui.checkbox(&mut draft.start_with_windows, "Lancer au démarrage");
+                    if update::store_install() {
+                        // Paquet du Store : le lancement au démarrage se règle dans Windows
+                        ui.horizontal(|ui| {
+                            ui.label("Lancer au démarrage");
+                            if theme::ghost_button(ui, &p, "Réglages Windows…", p.text).on_hover_text("Paramètres › Applications › Démarrage").clicked() {
+                                let _ = std::process::Command::new("explorer").arg("ms-settings:startupapps").spawn();
+                            }
+                        });
+                    } else {
+                        ui.checkbox(&mut draft.start_with_windows, "Lancer au démarrage");
+                    }
                     ui.end_row();
 
                     ui.label(RichText::new("Liens d'ami").color(p.muted)).on_hover_text("Durée de validité de votre lien d'ami");
@@ -2077,6 +2088,9 @@ fn self_account(
     theme::section(ui, p, "Application");
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("Version {}", update::VERSION)).color(p.text));
+        if update::store_install() {
+            ui.label(RichText::new("· mises à jour par le Microsoft Store").small().color(p.muted));
+        }
         if let Some(u) = updates {
             let status = match u.get() {
                 update::State::Checking => "recherche…".to_string(),

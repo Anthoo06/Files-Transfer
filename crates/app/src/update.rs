@@ -303,6 +303,27 @@ fn download_and_replace(r: &Release, done: &AtomicU64) -> Result<()> {
     result
 }
 
+/// Installée depuis le Microsoft Store (paquet MSIX) : le Store fait les mises à jour,
+/// et le dossier d'installation est en lecture seule.
+pub fn store_install() -> bool {
+    static STORE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STORE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+            const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+            let mut len: u32 = 0;
+            // Dans un paquet : « tampon trop petit » (122) ; hors paquet : 15700
+            let r = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+            r as i32 != APPMODEL_ERROR_NO_PACKAGE
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
 /// Lance la nouvelle version (elle attend que celle-ci se ferme).
 pub fn relaunch() {
     if let Ok(exe) = std::env::current_exe() {
