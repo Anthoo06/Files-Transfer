@@ -199,3 +199,82 @@ fn meme_destination_refusee() {
     shutdown(&[&alice, &bob]);
     let _ = std::fs::remove_dir_all(&root);
 }
+/// Demande d'ami refusée par erreur : l'ancien lien reste refusé, mais un lien
+/// tout neuf (créé après le refus) permet de redevenir amis.
+#[test]
+fn refus_d_ami_rattrapable() {
+    let root = temp_dir("refusami");
+    let alice = client(&root, "alice");
+    let bob = client(&root, "bob");
+    register(&alice, "alice");
+    register(&bob, "bob");
+    let old = new_link(&alice);
+    bob.send(Cmd::AddFriend(old.clone()));
+    wait(&alice, "demande", 20, |m| m.requests_in.iter().any(|r| r.name == "bob"));
+    alice.send(Cmd::RespondRequest { user: "bob".into(), accept: false });
+    wait(&bob, "refus appris", 60, |m| has_notice(m, true, "a refusé"));
+    // L'ancien lien, encore valable, ne permet pas d'insister
+    bob.send(Cmd::AddFriend(old));
+    wait(&bob, "refusé encore", 60, |m| m.notices.iter().filter(|n| n.text.contains("a refusé")).count() >= 2);
+    assert!(alice.model.lock().unwrap().requests_in.is_empty(), "pas de nouvelle demande avec l'ancien lien");
+    // Un nouveau lien donné exprès : la demande arrive, et l'amitié se fait
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let fresh = new_link(&alice);
+    bob.send(Cmd::AddFriend(fresh));
+    wait(&alice, "nouvelle demande", 30, |m| m.requests_in.iter().any(|r| r.name == "bob"));
+    alice.send(Cmd::RespondRequest { user: "bob".into(), accept: true });
+    wait(&bob, "amis", 30, |m| m.friends.iter().any(|f| f.name == "alice" && f.online));
+
+    shutdown(&[&alice, &bob]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+/// Fichier à remplacer ouvert ailleurs (verrouillé) : le fichier reçu est gardé
+/// sous un autre nom au lieu d'être perdu ; une demande d'ami envoyée peut être retirée.
+#[test]
+fn remplacement_impossible_et_demande_retiree() {
+    let root = temp_dir("verrou");
+    let alice = client(&root, "alice");
+    let bob = client(&root, "bob");
+    register(&alice, "alice");
+    register(&bob, "bob");
+    befriend(&alice, "alice", &bob, "bob");
+
+    let src = root.join("rapport.pdf");
+    make_file(&src, 2 * 1024 * 1024);
+    let dest = recus(&root, "bob").join("rapport.pdf");
+    std::fs::create_dir_all(recus(&root, "bob")).unwrap();
+    std::fs::write(&dest, b"ancienne version").unwrap();
+    // Ouvert sans partage, comme par un lecteur PDF
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+    }
+    let lock = o.open(&dest).unwrap();
+    alice.send(Cmd::Send { to: "bob".into(), paths: vec![src.clone()] });
+    wait(&bob, "offre", 20, |m| m.transfers.iter().any(|t| t.status == Status::Incoming));
+    let id = bob.model.lock().unwrap().transfers[0].id;
+    bob.send(Cmd::Accept { id, dest: Some(dest.clone()) });
+    wait(&bob, "reçu", 60, |m| m.transfers.iter().any(|t| t.id == id && t.status == Status::Done));
+    let got = bob.model.lock().unwrap().transfers[0].path.clone().unwrap();
+    assert_eq!(got, recus(&root, "bob").join("rapport (2).pdf"), "gardé à côté");
+    assert_eq!(hash_file(&got), hash_file(&src));
+    drop(lock);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"ancienne version");
+
+    // Demande d'ami vers quelqu'un qui ne répondra pas : retirée
+    let carol = client(&root, "carol");
+    register(&carol, "carol");
+    let link = new_link(&carol);
+    shutdown(&[&carol]);
+    alice.send(Cmd::AddFriend(link));
+    wait(&alice, "demande en attente", 10, |m| m.requests_out.iter().any(|r| r.0 == "carol"));
+    let cid = alice.model.lock().unwrap().requests_out[0].2.clone();
+    alice.send(Cmd::CancelRequest(cid));
+    wait(&alice, "demande retirée", 10, |m| m.requests_out.is_empty());
+
+    shutdown(&[&alice, &bob]);
+    let _ = std::fs::remove_dir_all(&root);
+}

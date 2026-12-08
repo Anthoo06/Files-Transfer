@@ -176,7 +176,8 @@ pub struct Model {
     pub friends: Vec<FriendView>,
     pub requests_in: Vec<RequestView>,
     /// Demandes envoyées : (nom, arrivée chez l'ami)
-    pub requests_out: Vec<(String, bool)>,
+    /// Demandes envoyées : nom, arrivée chez la personne, identifiant de son appareil
+    pub requests_out: Vec<(String, bool, String)>,
     pub transfers: Vec<TransferView>,
     /// Lien d'ami et date d'expiration (secondes depuis 1970)
     pub invite: Option<(String, u64)>,
@@ -213,6 +214,8 @@ pub enum Cmd {
     MarkVerified(String),
     /// Nom affiché choisi pour un ami (vide : reprendre le sien)
     RenameFriend { who: String, alias: String },
+    /// Retire une demande d'ami envoyée (identifiant de l'appareil)
+    CancelRequest(String),
     CreateInvite,
     RevokeInvites,
     /// Fichiers et dossiers à envoyer
@@ -736,7 +739,7 @@ impl Actor {
             rlabels.insert(label.clone(), id);
             requests.push(RequestView { id: r.id.clone(), name: label, fingerprint: crypto::group(&fp, 4, '-'), similar });
         }
-        let outs: Vec<(String, bool)> = self.state.requests_out.iter().map(|r| (r.name.clone(), r.delivered)).collect();
+        let outs: Vec<(String, bool, String)> = self.state.requests_out.iter().map(|r| (r.name.clone(), r.delivered, r.id.clone())).collect();
         self.friend_labels = labels;
         self.request_labels = rlabels;
         self.model(|m| {
@@ -1262,6 +1265,18 @@ impl Actor {
                 }
             }
             Cmd::RenameFriend { who, alias } => self.rename_friend(&who, &alias),
+            Cmd::CancelRequest(id) => {
+                if let Some(pos) = self.state.requests_out.iter().position(|r| r.id == id) {
+                    let r = self.state.requests_out.remove(pos);
+                    if let Ok(peer) = parse_id(&id) {
+                        self.retry.remove(&peer);
+                        self.warned.remove(&peer);
+                    }
+                    self.save_state();
+                    self.refresh_people();
+                    self.notice(format!("Demande à {} retirée", r.name), false);
+                }
+            }
             Cmd::CreateInvite => self.create_invite(),
             Cmd::RevokeInvites => {
                 self.state.invites.clear();
@@ -1376,6 +1391,7 @@ impl Actor {
             self.retry.remove(&id);
             self.notice(format!("{} est maintenant votre ami", r.name), false);
         } else if !self.state.blocked.contains(&h) {
+            self.state.blocked_at.insert(h.clone(), now_secs());
             self.state.blocked.push(h);
         }
         self.save_state();
@@ -1451,7 +1467,7 @@ impl Actor {
         if self.state.invites.len() >= MAX_INVITES {
             self.state.invites.remove(0);
         }
-        self.state.invites.push(Invite { token: hex::encode(token), expires });
+        self.state.invites.push(Invite { token: hex::encode(token), expires, created: now });
         self.save_state();
         let ev = self.net_ev();
         let local = self.settings.local_only;
@@ -1781,13 +1797,16 @@ impl Actor {
                 if self.is_friend(&peer) {
                     self.update_friend(&peer, &name, addr);
                     self.establish(peer, conn, send, recv, false, Some(welcome));
-                } else if self.state.blocked.contains(&h) {
+                } else if self.state.blocked.contains(&h) && !self.fresh_token_for(&token, &h) {
+                    // (Seul un lien créé après le refus le débloque : on lui en a redonné un exprès)
                     Self::reply_and_close(conn, send, Msg::Declined);
                 } else if let Some(r) = self.state.requests_in.iter_mut().find(|r| r.id == h) {
                     r.addr = addr;
                     self.save_state();
                     Self::reply_and_close(conn, send, Msg::Pending);
                 } else if self.valid_token(&token) && self.state.requests_in.len() < MAX_REQUESTS_IN {
+                    self.state.blocked.retain(|b| *b != h);
+                    self.state.blocked_at.remove(&h);
                     let name = net::clean_name(&name);
                     self.state.requests_in.push(RequestIn { id: h, name: name.clone(), addr });
                     self.save_state();
@@ -1804,6 +1823,13 @@ impl Actor {
             }
             _ => conn.close(1u32.into(), b"protocole"),
         }
+    }
+
+    /// Lien encore valable et créé après le refus de cet appareil.
+    fn fresh_token_for(&self, token: &[u8; 16], h: &str) -> bool {
+        let now = now_secs();
+        let since = self.state.blocked_at.get(h).copied().unwrap_or(u64::MAX);
+        self.state.invites.iter().any(|i| i.expires > now && i.created > since && hex::decode(&i.token).is_ok_and(|t| crypto::ct_eq(&t, token)))
     }
 
     fn valid_token(&self, token: &[u8; 16]) -> bool {
@@ -2035,7 +2061,8 @@ impl Actor {
         }
         for (id, t) in self.ins.iter_mut().filter(|(_, t)| t.from == peer) {
             t.pause.peer = false;
-            if t.status == Status::Paused && !t.pause.me && !t.writing {
+            // Acceptée mais pas commencée : elle attendra son retour (pas « commence l'envoi »)
+            if (t.status == Status::Accepted || (t.status == Status::Paused && !t.pause.me)) && !t.writing {
                 t.status = Status::Interrupted;
                 unpaused.push(*id);
             }
@@ -2461,6 +2488,10 @@ impl Actor {
                     NetEv::InEnded { id, result } => self.on_in_ended(id, result),
                     NetEv::InviteAddr { token, expires, addr } => {
                         let Some(me) = self.me.as_ref() else { return };
+                        // Liens désactivés pendant la préparation : celui-ci ne doit pas s'afficher
+                        if !self.state.invites.iter().any(|i| i.token == hex::encode(token)) {
+                            return;
+                        }
                         let link = FriendLink { id: *me.id.as_bytes(), name: me.name.clone(), token, addr };
                         match link.encode() {
                             Ok(l) => self.model(|m| m.invite = Some((l, expires))),

@@ -117,7 +117,7 @@ struct View {
     auth_error: Option<String>,
     friends: Vec<FriendView>,
     requests_in: Vec<RequestView>,
-    requests_out: Vec<(String, bool)>,
+    requests_out: Vec<(String, bool, String)>,
     transfers: Vec<TransferView>,
     invite: Option<(String, u64)>,
     notices: Vec<(String, bool, f32)>,
@@ -621,12 +621,18 @@ impl App {
         });
         ui.add_space(4.0);
         // D'abord ce qui attend une réponse, puis ce qui avance, puis l'historique
-        let mut list: Vec<&TransferView> = v.transfers.iter().collect();
-        list.sort_by_key(|t| match t.status {
-            Status::Incoming => 0,
-            s if !s.is_final() => 1,
-            _ => 2,
+        // Dans chaque groupe, le plus récent en haut (un nouvel envoi ne doit pas se
+        // retrouver tout en bas d'une longue liste)
+        let mut list: Vec<(usize, &TransferView)> = v.transfers.iter().enumerate().collect();
+        list.sort_by_key(|(i, t)| {
+            let group = match t.status {
+                Status::Incoming => 0,
+                s if !s.is_final() => 1,
+                _ => 2,
+            };
+            (group, std::cmp::Reverse(*i))
         });
+        let list: Vec<&TransferView> = list.into_iter().map(|(_, t)| t).collect();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for t in list {
                 theme::card(ui, &p, t.status == Status::Incoming, |ui| self.transfer_card(ui, v, t));
@@ -860,8 +866,20 @@ impl App {
             }
             if !v.requests_out.is_empty() {
                 ui.add_space(14.0);
-                let names: Vec<&str> = v.requests_out.iter().map(|(n, _)| n.as_str()).collect();
-                ui.label(RichText::new(format!("En attente de réponse : {}", names.join(", "))).small().color(p.muted));
+                theme::section(ui, &p, "Demandes envoyées");
+                // Chacune peut être retirée (mauvais lien, personne qui ne répond pas)
+                for (name, delivered, id) in &v.requests_out {
+                    ui.horizontal(|ui| {
+                        let state = if *delivered { "attend sa réponse" } else { "pas encore arrivée" };
+                        ui.label(RichText::new(format!("{name} · {state}")).small().color(p.muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let r = ui.add(egui::Button::new(RichText::new("Retirer").small().color(p.muted)).frame(false));
+                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.core.send(Cmd::CancelRequest(id.clone()));
+                            }
+                        });
+                    });
+                }
             }
         });
     }
@@ -1112,7 +1130,8 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     ui.label(RichText::new(format!("{who} · {size} · {} · ", fmt_when(h.at, now, offset))).small().color(p.muted));
                                     let color = if h.ok { p.accent } else if h.text.starts_with("Échec") { p.danger } else { p.warn };
-                                    let state = if h.ok { "terminé".to_string() } else { h.text.to_lowercase() };
+                                    // (seulement la première lettre : les noms et chemins gardent leur casse)
+                                    let state = if h.ok { "terminé".to_string() } else { lower_first(&h.text) };
                                     ui.label(RichText::new(state).small().color(color)).on_hover_text(&h.text);
                                 });
                             });
@@ -1748,12 +1767,25 @@ fn status_text(p: &Palette, t: &TransferView) -> (String, Color32) {
         Status::Accepted => (s("connexion…"), p.muted),
         Status::Transferring => (String::new(), p.muted),
         Status::Interrupted => (s("coupé, reprise automatique"), p.warn),
+        // Pause automatique (disque plein) : la raison et quoi faire
+        Status::Paused if t.paused_me && t.text.starts_with("Disque plein") => (lower_first(&t.text), p.danger),
         Status::Paused if t.paused_me => (s("en pause"), p.warn),
         Status::Paused => (format!("mis en pause par {}", t.peer), p.warn),
         Status::Done => (s(if t.dir == Dir::In { "terminé, vérifié" } else { "reçu et vérifié" }), p.accent),
         Status::Declined => (s("refusé"), p.warn),
         Status::Cancelled => (s("annulé"), p.muted),
+        // Le texte commence souvent déjà par « Échec » : pas de « échec : Échec : … »
+        Status::Failed if t.text.starts_with("Échec") => (lower_first(&t.text), p.danger),
         Status::Failed => (if t.text.is_empty() { s("échec") } else { format!("échec : {}", t.text) }, p.danger),
+    }
+}
+
+/// Première lettre en minuscule (texte placé après « · »).
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_lowercase().chain(c).collect(),
+        None => String::new(),
     }
 }
 
@@ -1817,8 +1849,23 @@ fn reveal(p: &Path) {
 }
 
 fn open_path(p: &Path) {
+    // Directement par Windows (comme un double-clic) : « explorer chemin » coupe les
+    // noms qui contiennent une virgule (« Facture 1,5.pdf »)
     #[cfg(windows)]
-    let r = std::process::Command::new("explorer").arg(p).spawn();
+    let r: std::io::Result<()> = {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let file: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+        // SAFETY : chaînes terminées par zéro, valides pendant l'appel.
+        let h = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+        if h as isize > 32 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("ouverture impossible"))
+        }
+    };
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg(p).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]

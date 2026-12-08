@@ -22,7 +22,7 @@ fn ajout_par_lien_et_transfert() {
     assert!(link.starts_with("tf://ami/"), "{link}");
     bob.send(Cmd::AddFriend(link));
     wait(&alice, "demande de bob", 20, |m| m.requests_in.iter().any(|r| r.name == "bob"));
-    wait(&bob, "demande reçue par alice", 20, |m| m.requests_out.iter().any(|(n, delivered)| n == "alice" && *delivered));
+    wait(&bob, "demande reçue par alice", 20, |m| m.requests_out.iter().any(|(n, delivered, _)| n == "alice" && *delivered));
     std::thread::sleep(Duration::from_millis(300));
     assert!(bob.model.lock().unwrap().friends.is_empty(), "le lien ne doit pas suffire sans acceptation");
     alice.send(Cmd::RespondRequest { user: "bob".into(), accept: true });

@@ -774,7 +774,9 @@ fn finish(m: &Manifest, locals: &[PathBuf], part: &Path, dest: PathBuf, overwrit
     loop {
         match std::fs::rename(part, &dest) {
             Ok(()) => break,
-            Err(_) if tries < 5 && !replace && dest.exists() => {
+            // Fichier à remplacer ouvert dans un autre programme (verrouillé) : plutôt
+            // que de perdre tout ce qui a été reçu, on l'enregistre à côté sous un autre nom
+            Err(_) if tries < 5 && dest.exists() => {
                 tries += 1;
                 dest = unique_path_of(dest.parent().unwrap_or(Path::new(".")), &name, m.folder);
             }

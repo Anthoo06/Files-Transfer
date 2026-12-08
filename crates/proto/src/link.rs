@@ -67,13 +67,14 @@ impl FriendLink {
     }
 
     pub fn decode(link: &str) -> Result<FriendLink> {
-        let s = link.trim();
-        let body = s
-            .get(..PREFIX.len())
-            .filter(|p| p.eq_ignore_ascii_case(PREFIX))
-            .map(|_| &s[PREFIX.len()..])
+        // Le lien peut être collé avec le message autour (« Voici mon lien : tf://ami/… . »,
+        // <tf://ami/…> sur Discord) : on le retrouve dans le texte
+        let start = link
+            .to_ascii_lowercase()
+            .find(PREFIX)
             .ok_or_else(|| anyhow!("ce n'est pas un lien d'ami Transfert Fichier (il commence par {PREFIX})"))?;
-        let raw = crate::crypto::base32_decode(body.trim_end_matches('/')).ok_or_else(|| anyhow!("lien d'ami abîmé"))?;
+        let body: String = link[start + PREFIX.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        let raw = crate::crypto::base32_decode(&body).ok_or_else(|| anyhow!("lien d'ami abîmé"))?;
         if raw.len() < 1 + 24 + 16 || raw[0] != VERSION {
             bail!("lien d'ami abîmé ou d'une ancienne version");
         }
@@ -105,6 +106,9 @@ mod tests {
         assert!(!s.contains("203") && !s.to_lowercase().contains("alice"), "le lien ne doit rien laisser lire : {s}");
         assert_eq!(FriendLink::decode(&s).unwrap(), l);
         assert_eq!(FriendLink::decode(&format!("  {}/  ", s.to_lowercase())).unwrap(), l);
+        // Collé avec le message autour
+        assert_eq!(FriendLink::decode(&format!("Voici mon lien : {s}. À plus !")).unwrap(), l);
+        assert_eq!(FriendLink::decode(&format!("<{s}>")).unwrap(), l);
 
         // Un seul caractère modifié : refusé
         let mut chars: Vec<char> = s.chars().collect();

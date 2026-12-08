@@ -238,6 +238,9 @@ pub struct RequestOut {
 pub struct Invite {
     pub token: String,
     pub expires: u64,
+    /// Création (secondes depuis 1970 ; 0 = ancienne version)
+    #[serde(default)]
+    pub created: u64,
 }
 
 /// Envoi pas encore terminé : repris au prochain démarrage.
@@ -316,6 +319,8 @@ pub struct State {
     pub invites: Vec<Invite>,
     /// Appareils dont on a refusé ou retiré l'amitié
     pub blocked: Vec<String>,
+    /// Date du refus de chaque appareil bloqué (secondes depuis 1970)
+    pub blocked_at: std::collections::HashMap<String, u64>,
     pub outs: Vec<SavedOut>,
     pub ins: Vec<SavedIn>,
     /// Dernier port réseau utilisé (réutilisé au démarrage suivant)
