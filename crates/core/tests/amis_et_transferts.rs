@@ -134,7 +134,7 @@ fn envoi_a_un_ami_hors_ligne() {
     let src = root.join("film.mkv");
     make_file(&src, 3 * 1024 * 1024);
     alice.send(Cmd::Send { to: "bob".into(), paths: vec![src.clone()] });
-    wait(&alice, "en attente", 10, |m| m.transfers.iter().any(|t| t.status == Status::Waiting));
+    wait(&alice, "en attente", 10, |m| m.transfers.iter().any(|t| t.status == Status::Waiting && t.text.contains("en ligne")));
 
     // Alice ferme puis rouvre l'application : l'envoi est toujours là
     shutdown(&[&alice]);

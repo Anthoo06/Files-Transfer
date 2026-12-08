@@ -94,12 +94,12 @@ impl Updater {
     }
 
     fn set(&self, s: State) {
-        *self.state.lock().unwrap() = s;
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = s;
         (self.repaint)();
     }
 
     pub fn get(&self) -> State {
-        self.state.lock().unwrap().clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Demande la dernière version. `manual` : l'utilisateur a cliqué (on affiche le résultat).
@@ -112,7 +112,9 @@ impl Updater {
             self.set(State::Checking);
         }
         match latest() {
-            Ok(Some(r)) => self.set(State::Available(r)),
+            // (Un clic sur « Mettre à jour » pendant la vérification ne doit pas être effacé)
+            Ok(Some(r)) if !matches!(self.get(), State::Downloading { .. } | State::Installed) => self.set(State::Available(r)),
+            Ok(Some(_)) => {}
             Ok(None) => {
                 if manual || matches!(self.get(), State::Checking) {
                     self.set(State::UpToDate);

@@ -17,10 +17,11 @@ pub fn encode<T: serde::Serialize>(v: &T) -> Result<Vec<u8>> {
 }
 
 pub fn decode<'a, T: serde::Deserialize<'a>>(b: &'a [u8]) -> Result<T> {
+    decode_limit(b, MAX_MSG as u64)
+}
+
+/// Décode avec une limite de taille choisie (la mémoire réservée ne peut jamais la dépasser).
+pub fn decode_limit<'a, T: serde::Deserialize<'a>>(b: &'a [u8], limit: u64) -> Result<T> {
     use bincode::Options;
-    Ok(bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .allow_trailing_bytes()
-        .with_limit(MAX_MSG as u64)
-        .deserialize(b)?)
+    Ok(bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes().with_limit(limit).deserialize(b)?)
 }

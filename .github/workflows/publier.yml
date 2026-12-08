@@ -44,3 +44,11 @@ jobs:
         with:
           files: target/release/transfert-fichier.exe
           generate_release_notes: true
+          body: |
+            ## Installation
+
+            Téléchargez **transfert-fichier.exe** ci-dessous et lancez-le : rien d'autre à installer.
+
+            > **Écran bleu « Windows a protégé votre PC » ?** C'est normal : l'application n'est pas signée (un certificat de signature est payant). Cliquez sur **Informations complémentaires** puis **Exécuter quand même**. Cela n'arrive qu'au premier lancement.
+
+            Déjà installée ? L'application propose elle-même la mise à jour (bandeau en haut de la fenêtre).

@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Identifiant du protocole de l'application (négocié à la connexion).
-pub const ALPN: &[u8] = b"transfert-fichier/3";
+/// Version 4 : dossiers et vérification de bout en bout.
+pub const ALPN: &[u8] = b"transfert-fichier/4";
 /// Taille maximale d'un nom de fichier ou d'un nom affiché transmis.
 pub const MAX_NAME: usize = 255;
 /// Délai pour la poignée de main applicative.
@@ -42,14 +43,21 @@ pub enum Msg {
     Invalid,
     /// L'ami nous retire de sa liste
     Removed,
-    /// Proposition d'envoi : rien n'est transmis avant `Accept`
-    Offer { id: u64, name: String, size: u64, resume: bool },
+    /// Proposition d'envoi : rien n'est transmis avant `Accept`.
+    /// `folder` : nombre de fichiers et de dossiers si c'est un dossier.
+    /// `manifest` : empreinte BLAKE3 de la liste des fichiers envoyée avec les données
+    /// (`manifest_len` octets) ; la liste reçue doit lui correspondre exactement.
+    Offer { id: u64, name: String, size: u64, resume: bool, folder: Option<(u64, u64)>, manifest: [u8; 32], manifest_len: u32 },
+    /// Pause (`paused`) ou fin de la pause demandée par l'un des deux
+    Pause { id: u64, paused: bool },
     /// Acceptation : envoyer à partir de `offset`
     Accept { id: u64, offset: u64 },
     Decline { id: u64 },
     Cancel { id: u64 },
-    /// Fichier entièrement reçu et enregistré
+    /// Fichier entièrement reçu, vérifié et enregistré
     Done { id: u64 },
+    /// Échec côté destinataire (vérification de bout en bout, disque…)
+    Failed { id: u64, reason: String },
 }
 
 /// En-tête d'un flux de données : identifiant du transfert et position de départ.
@@ -90,8 +98,10 @@ pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Msg> {
         bail!("message invalide");
     }
     // Noms de personnes : toujours nettoyés avant d'être utilisés ou affichés
-    if let Msg::Hello { name, .. } | Msg::FriendRequest { name, .. } | Msg::Welcome { name, .. } = &mut m {
-        *name = clean_name(name);
+    match &mut m {
+        Msg::Hello { name, .. } | Msg::FriendRequest { name, .. } | Msg::Welcome { name, .. } => *name = clean_name(name),
+        Msg::Failed { reason, .. } => *reason = reason.chars().filter(|c| !is_hidden_char(*c)).take(200).collect(),
+        _ => {}
     }
     Ok(m)
 }
@@ -101,7 +111,8 @@ fn valid(m: &Msg) -> bool {
         Msg::Hello { name, addr } | Msg::FriendRequest { name, addr, .. } | Msg::Welcome { name, addr } => {
             name.len() <= MAX_NAME && !clean_name(name).is_empty() && addr.is_valid()
         }
-        Msg::Offer { name, .. } => !name.is_empty() && name.len() <= MAX_NAME,
+        Msg::Offer { name, manifest_len, .. } => !name.is_empty() && name.len() <= MAX_NAME && (*manifest_len as usize) <= crate::files::MAX_MANIFEST,
+        Msg::Failed { reason, .. } => reason.len() <= 300,
         _ => true,
     }
 }
@@ -122,6 +133,54 @@ pub fn is_hidden_char(c: char) -> bool {
 pub fn clean_name(raw: &str) -> String {
     let visible: String = raw.chars().map(|c| if is_hidden_char(c) { ' ' } else { c }).collect();
     visible.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(32).collect()
+}
+
+/// Forme « squelette » d'un nom : deux noms qui se ressemblent à l'œil
+/// (casse, accents, lettres cyrilliques ou grecques identiques aux latines,
+/// 0/O, 1/l/I, « rn »/« m », espaces et tirets) ont le même squelette.
+pub fn skeleton(name: &str) -> String {
+    let mut s = String::with_capacity(name.len());
+    for c in name.chars().flat_map(char::to_lowercase) {
+        // Pleine largeur (ＬＵＣＡＳ) vers ASCII
+        let c = if ('\u{FF01}'..='\u{FF5E}').contains(&c) { char::from_u32(c as u32 - 0xFEE0).unwrap_or(c) } else { c };
+        let mapped: &str = match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ą' | 'а' | 'α' | '@' | '4' => "a",
+            'ç' | 'ć' | 'č' | 'с' | 'ϲ' => "c",
+            'ď' | 'đ' | 'ԁ' => "d",
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' | 'ě' | 'е' | 'ё' | 'ε' | '3' => "e",
+            'ğ' | 'ģ' => "g",
+            'һ' => "h",
+            'i' | 'ì' | 'í' | 'î' | 'ï' | 'ī' | 'ı' | 'і' | 'ї' | 'ι' | '1' | '!' | '|' | 'ł' | 'ӏ' | 'l' => "l",
+            'ј' => "j",
+            'κ' | 'к' => "k",
+            'ñ' | 'ń' | 'ň' | 'η' => "n",
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'о' | 'ο' | 'σ' | '0' => "o",
+            'р' | 'ρ' => "p",
+            'ř' | 'г' => "r",
+            'ś' | 'š' | 'ş' | 'ѕ' | '5' | '$' => "s",
+            'ť' | 'т' | 'τ' | '7' => "t",
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'υ' | 'μ' => "u",
+            'ν' | 'ѵ' => "v",
+            'ω' | 'ш' => "w",
+            'х' | 'χ' => "x",
+            'ý' | 'ÿ' | 'у' | 'γ' => "y",
+            'ź' | 'ż' | 'ž' | '2' => "z",
+            'œ' => "oe",
+            'æ' => "ae",
+            'ß' => "ss",
+            'b' | 'ь' | 'в' | 'β' | '6' | '8' => "b",
+            '9' | 'q' => "q",
+            c if c.is_alphanumeric() => {
+                s.push(c);
+                continue;
+            }
+            // Espaces, tirets, points, soulignés… ignorés
+            _ => continue,
+        };
+        s.push_str(mapped);
+    }
+    // Groupes de lettres qui imitent une autre lettre (i, I et l sont déjà confondus)
+    s.replace("rn", "m").replace("vv", "w").replace("cl", "d")
 }
 
 pub fn id_hex(id: &EndpointId) -> String {
@@ -181,5 +240,23 @@ mod tests {
         assert_eq!(clean_name("a\u{200B}\u{200B}b\nc"), "a b c");
         assert_eq!(clean_name("\u{2066}\u{FEFF}"), "");
         assert_eq!(clean_name(&"x".repeat(80)).chars().count(), 32);
+    }
+
+    #[test]
+    fn noms_qui_se_ressemblent() {
+        let same = |a: &str, b: &str| skeleton(a) == skeleton(b);
+        assert!(same("Lucas", "lucas"));
+        assert!(same("Lucas", "Lucаs")); // « а » cyrillique
+        assert!(same("Lucas", "Lu cas"));
+        assert!(same("Lucas", "1ucas"));
+        assert!(same("Lucas", "Ｌｕｃａｓ"));
+        assert!(same("Élodie", "elodie"));
+        assert!(same("Emma", "Ernma"));
+        assert!(same("Bob", "B0b"));
+        assert!(same("Paul", "PauI")); // I majuscule pour l
+        assert!(same("léa_02", "Lea-O2"));
+        assert!(!same("Lucas", "Lucie"));
+        assert!(!same("Tom", "Tim"));
+        assert!(!same("Anna", "Hanna"));
     }
 }

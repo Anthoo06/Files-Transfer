@@ -36,6 +36,10 @@ pub struct Settings {
     pub theme: Theme,
     /// Réseau local uniquement (tests) : ni relais ni annuaire
     pub local_only: bool,
+    /// Notification Windows quand quelqu'un veut envoyer quelque chose (ou devenir ami)
+    pub notifications: bool,
+    /// Lancer l'application à l'ouverture de la session Windows
+    pub start_with_windows: bool,
 }
 
 impl Default for Settings {
@@ -44,7 +48,16 @@ impl Default for Settings {
             .and_then(|d| d.download_dir().map(|p| p.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Transfert Fichier");
-        Settings { ask_each_time: false, download_dir: dl, invite_hours: 72, open_when_done: false, theme: Theme::Horizon, local_only: false }
+        Settings {
+            ask_each_time: false,
+            download_dir: dl,
+            invite_hours: 72,
+            open_when_done: false,
+            theme: Theme::Horizon,
+            local_only: false,
+            notifications: true,
+            start_with_windows: false,
+        }
     }
 }
 
@@ -197,6 +210,9 @@ pub struct Friend {
     /// Dernières adresses connues
     #[serde(default)]
     pub addr: PeerAddr,
+    /// Nom choisi par nous pour cet ami (remplace le sien à l'affichage)
+    #[serde(default)]
+    pub alias: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -232,8 +248,9 @@ pub struct SavedOut {
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
-    /// Date de modification du fichier au moment de l'envoi (détecte une modification)
-    pub mtime: u64,
+    /// Mis en pause par nous
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// Réception acceptée pas encore terminée : reprise au bon endroit.
@@ -246,6 +263,48 @@ pub struct SavedIn {
     pub dest: PathBuf,
     #[serde(default)]
     pub overwrite: bool,
+    #[serde(default)]
+    pub folder: Option<(u64, u64)>,
+    /// Empreinte de la liste des fichiers proposée (hex)
+    #[serde(default)]
+    pub manifest: String,
+    #[serde(default)]
+    pub manifest_len: u32,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+/// Transfert terminé (réussi ou non), gardé dans l'historique.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HistoryEntry {
+    pub id: u64,
+    /// Fin du transfert (secondes depuis 1970)
+    pub at: u64,
+    /// Reçu (sinon envoyé)
+    pub incoming: bool,
+    pub peer: String,
+    pub name: String,
+    pub size: u64,
+    #[serde(default)]
+    pub folder: Option<(u64, u64)>,
+    /// Terminé avec succès
+    pub ok: bool,
+    /// État en quelques mots (« Reçu de … », « Annulé », « Échec : … »)
+    pub text: String,
+    /// Fichier ou dossier reçu
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+}
+
+/// Nombre d'entrées gardées dans l'historique.
+pub const HISTORY_MAX: usize = 1000;
+
+pub fn load_history(dir: &Path) -> Vec<HistoryEntry> {
+    load_json(&dir.join("historique.json")).unwrap_or_default()
+}
+
+pub fn save_history(dir: &Path, h: &[HistoryEntry]) -> Result<()> {
+    write_atomic(&dir.join("historique.json"), &serde_json::to_vec(h)?)
 }
 
 #[derive(Serialize, Deserialize, Default)]

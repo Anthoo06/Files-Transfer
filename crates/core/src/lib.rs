@@ -11,12 +11,13 @@
 //! - aucune donnée de fichier n'est acceptée avant l'acceptation du destinataire.
 
 pub mod files;
+pub mod journal;
 pub mod net;
 pub mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +32,7 @@ use tokio::time::timeout;
 
 use files::{RecvEnd, SendEnd};
 use net::{id_hex, parse_id, Msg};
-pub use store::{Settings, Theme};
+pub use store::{HistoryEntry, Settings, Theme};
 use store::{Account, Friend, Invite, RequestIn, RequestOut, SavedIn, SavedOut, SavedSession, State};
 
 /// Durée de « Rester connecté ».
@@ -74,6 +75,12 @@ pub struct FriendView {
     pub status: KeyStatus,
     pub safety: String,
     pub fingerprint: String,
+    /// Nom qu'il s'est donné (le nom affiché peut être celui choisi par nous)
+    pub own_name: String,
+    /// Nom choisi par nous
+    pub alias: Option<String>,
+    /// Nom trop proche de celui d'un autre ami (ou du nôtre) : les deux sont marqués
+    pub similar: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +88,8 @@ pub struct RequestView {
     pub id: String,
     pub name: String,
     pub fingerprint: String,
+    /// Ressemble au nom d'un ami (ou au nôtre) : attention à l'usurpation
+    pub similar: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +109,8 @@ pub enum Status {
     Transferring,
     /// Coupure : reprendra automatiquement
     Interrupted,
+    /// En pause (par nous ou par l'ami) : reprend quand plus personne ne la demande
+    Paused,
     Done,
     Declined,
     Cancelled,
@@ -115,7 +126,7 @@ impl Status {
         match self {
             Status::Waiting | Status::Incoming => 1,
             Status::Accepted => 2,
-            Status::Transferring | Status::Interrupted => 3,
+            Status::Transferring | Status::Interrupted | Status::Paused => 3,
             Status::Done => 4,
             _ => 0,
         }
@@ -139,6 +150,12 @@ pub struct TransferView {
     pub started: Option<Instant>,
     pub elapsed: Option<Duration>,
     pub start_bytes: u64,
+    /// Dossier : nombre de fichiers et de sous-dossiers
+    pub folder: Option<(u64, u64)>,
+    /// Mis en pause par nous (« Reprendre » possible)
+    pub paused_me: bool,
+    /// Peut être mis en pause (accepté et pas terminé)
+    pub can_pause: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -167,8 +184,19 @@ pub struct Model {
     pub settings: Settings,
     /// Une demande est arrivée : l'interface attire l'attention
     pub attention: bool,
+    /// Notifications à montrer (titre, texte) : proposition d'envoi, demande d'ami
+    pub alerts: Vec<(String, String)>,
+    /// Transferts terminés, du plus récent au plus ancien (gardés d'une fois sur l'autre)
+    pub history: Vec<HistoryEntry>,
     /// Fichiers tout juste reçus (pour « ouvrir le dossier »)
     pub just_received: Vec<PathBuf>,
+    /// Le cœur s'est arrêté sur une erreur grave : l'application doit redémarrer
+    pub fatal: Option<String>,
+}
+
+/// Texte d'une panique (message seulement).
+pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "erreur interne".into())
 }
 
 pub enum Cmd {
@@ -183,14 +211,21 @@ pub enum Cmd {
     RespondRequest { user: String, accept: bool },
     RemoveFriend(String),
     MarkVerified(String),
+    /// Nom affiché choisi pour un ami (vide : reprendre le sien)
+    RenameFriend { who: String, alias: String },
     CreateInvite,
     RevokeInvites,
+    /// Fichiers et dossiers à envoyer
     Send { to: String, paths: Vec<PathBuf> },
-    /// `dest` : chemin choisi par l'utilisateur, sinon dossier par défaut
+    /// `dest` : chemin choisi par l'utilisateur (dossier où le mettre, pour un
+    /// dossier reçu), sinon dossier de réception par défaut
     Accept { id: TransferId, dest: Option<PathBuf> },
     Decline(TransferId),
     Cancel(TransferId),
+    Pause(TransferId),
+    Resume(TransferId),
     ClearFinished,
+    ClearHistory,
     SaveSettings(Settings),
     Shutdown,
 }
@@ -201,6 +236,7 @@ pub struct Core {
     pub model: Arc<Mutex<Model>>,
     /// Signalé quand le cœur s'est arrêté proprement (état enregistré)
     stopped: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    dir: PathBuf,
 }
 
 impl Core {
@@ -222,25 +258,52 @@ impl Core {
             notices: vec![],
             settings: settings.clone(),
             attention: false,
+            alerts: vec![],
+            history: vec![],
             just_received: vec![],
+            fatal: None,
         }));
         let (tx, rx) = mpsc::unbounded_channel();
+        let dir = config_dir.clone();
         let m = model.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("transfert-reseau".into())
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                    .expect("runtime");
+        let spawned = std::thread::Builder::new().name("transfert-reseau".into()).spawn(move || {
+            let m2 = m.clone();
+            let rp = repaint.clone();
+            let cfg = config_dir.clone();
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
                 rt.block_on(Actor::new(config_dir, settings, account, m, repaint).run(rx));
                 rt.shutdown_timeout(Duration::from_secs(2));
-                let _ = done_tx.send(());
-            })
-            .expect("thread réseau");
-        Core { tx, model, stopped: Arc::new(Mutex::new(done_rx)) }
+                anyhow::Ok(())
+            }));
+            // Le cœur s'est arrêté anormalement : l'interface le dit au lieu de rester figée
+            let fatal = match run {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("démarrage du réseau impossible : {e}")),
+                Err(p) => Some(panic_text(&p)),
+            };
+            if let Some(why) = fatal {
+                journal::log(&cfg, &format!("ARRÊT DU CŒUR : {why}"));
+                m2.lock().unwrap_or_else(|e| e.into_inner()).fatal = Some(why);
+                rp();
+            }
+            let _ = done_tx.send(());
+        });
+        if let Err(e) = spawned {
+            model.lock().unwrap_or_else(|e| e.into_inner()).fatal = Some(format!("impossible de démarrer : {e}"));
+        }
+        Core { tx, model, stopped: Arc::new(Mutex::new(done_rx)), dir }
+    }
+
+    /// Dossier de configuration (paramètres, compte, rapports).
+    pub fn config_dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    /// Accès au modèle partagé (même après un plantage d'un autre fil d'exécution).
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, Model> {
+        self.model.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn send(&self, c: Cmd) {
@@ -263,6 +326,8 @@ enum Ev {
     Derived { kind: AuthKind, result: Result<Derived> },
     /// Événement réseau d'une session de connexion (`gen`)
     Net { gen: u64, ev: NetEv },
+    /// Liste des fichiers d'un envoi préparée
+    Scanned { gen: u64, id: TransferId, to: EndpointId, path: PathBuf, result: Result<(files::Source, u64)> },
 }
 
 enum AuthKind {
@@ -312,22 +377,52 @@ struct Retry {
     delay: Duration,
 }
 
+/// Qui demande la pause : le transfert ne reprend que quand personne ne la demande.
+#[derive(Clone, Copy, Default, Debug)]
+struct Pause {
+    me: bool,
+    peer: bool,
+}
+
+impl Pause {
+    fn on(self) -> bool {
+        self.me || self.peer
+    }
+}
+
 struct OutT {
     to: EndpointId,
-    path: PathBuf,
+    src: Arc<files::Source>,
     name: String,
     size: u64,
-    mtime: u64,
     progress: Arc<AtomicU64>,
-    cancel: Arc<AtomicBool>,
+    stop: files::Stop,
     status: Status,
     running: bool,
+    pause: Pause,
+}
+
+impl OutT {
+    fn offer(&self, id: TransferId, resume: bool) -> Msg {
+        Msg::Offer {
+            id,
+            name: self.name.clone(),
+            size: self.size,
+            resume,
+            folder: self.src.folder(),
+            manifest: self.src.hash,
+            manifest_len: self.src.bytes.len() as u32,
+        }
+    }
 }
 
 struct InT {
     from: EndpointId,
     name: String,
     size: u64,
+    folder: Option<(u64, u64)>,
+    manifest_hash: [u8; 32],
+    manifest_len: u32,
     status: Status,
     /// L'utilisateur a accepté : les reprises sont automatiques
     accepted: bool,
@@ -337,8 +432,9 @@ struct InT {
     /// Position annoncée dans notre `Accept` : seul un flux qui commence là est lu
     expect: u64,
     progress: Arc<AtomicU64>,
-    cancel: Arc<AtomicBool>,
+    stop: files::Stop,
     writing: bool,
+    pause: Pause,
 }
 
 struct Identity {
@@ -370,6 +466,27 @@ struct Actor {
     request_labels: HashMap<String, EndpointId>,
     /// Demandes d'ami déjà signalées comme injoignables
     warned: HashSet<EndpointId>,
+    /// Envois dont la liste des fichiers est en préparation
+    preparing: HashSet<TransferId>,
+    /// Dernière relance des réceptions arrêtées alors que l'ami est en ligne
+    nudged: Instant,
+}
+
+/// Lance une tâche et appelle `done` avec son résultat, même si elle plante
+/// (un transfert ne reste jamais bloqué « en cours »).
+fn spawn_guarded<T: Send + 'static>(
+    fut: impl std::future::Future<Output = Result<T>> + Send + 'static,
+    done: impl FnOnce(Result<T>) + Send + 'static,
+) {
+    let h = tokio::spawn(fut);
+    tokio::spawn(async move {
+        let r = match h.await {
+            Ok(r) => r,
+            Err(e) if e.is_panic() => Err(anyhow!("erreur interne ({})", panic_text(&*e.into_panic()))),
+            Err(_) => Err(anyhow!("tâche interrompue")),
+        };
+        done(r);
+    });
 }
 
 fn now_secs() -> u64 {
@@ -425,6 +542,8 @@ impl Actor {
             friend_labels: HashMap::new(),
             request_labels: HashMap::new(),
             warned: HashSet::new(),
+            preparing: HashSet::new(),
+            nudged: Instant::now(),
         }
     }
 
@@ -449,11 +568,14 @@ impl Actor {
     // -------------------------------------------------------------- Outils
 
     fn model<R>(&self, f: impl FnOnce(&mut Model) -> R) -> R {
-        f(&mut self.model.lock().unwrap())
+        f(&mut self.model.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn notice(&self, text: impl Into<String>, error: bool) {
         let text = text.into();
+        if error {
+            journal::log(&self.dir, &text);
+        }
         self.model(|m| {
             m.notices.push(Notice { text, error, at: Instant::now() });
             if m.notices.len() > 8 {
@@ -476,13 +598,26 @@ impl Actor {
             .outs
             .iter()
             .filter(|(_, t)| !t.status.is_final())
-            .map(|(id, t)| SavedOut { id: *id, to: id_hex(&t.to), path: t.path.clone(), name: t.name.clone(), size: t.size, mtime: t.mtime })
+            .map(|(id, t)| SavedOut { id: *id, to: id_hex(&t.to), path: t.src.root.clone(), name: t.name.clone(), size: t.size, paused: t.pause.me })
             .collect();
         self.state.ins = self
             .ins
             .iter()
             .filter(|(_, t)| t.accepted && !t.status.is_final())
-            .filter_map(|(id, t)| Some(SavedIn { id: *id, from: id_hex(&t.from), name: t.name.clone(), size: t.size, dest: t.dest.clone()?, overwrite: t.overwrite }))
+            .filter_map(|(id, t)| {
+                Some(SavedIn {
+                    id: *id,
+                    from: id_hex(&t.from),
+                    name: t.name.clone(),
+                    size: t.size,
+                    dest: t.dest.clone()?,
+                    overwrite: t.overwrite,
+                    folder: t.folder,
+                    manifest: hex::encode(t.manifest_hash),
+                    manifest_len: t.manifest_len,
+                    paused: t.pause.me,
+                })
+            })
             .collect();
         if self.me.is_some() {
             if let Err(e) = self.state.save(&self.dir) {
@@ -545,12 +680,35 @@ impl Actor {
     fn refresh_people(&mut self) {
         let Some(me) = self.me.as_ref() else { return };
         let mine = *me.id.as_bytes();
+        let my_skel = net::skeleton(&me.name);
+        // Noms qui se ressemblent (entre amis, ou avec le nôtre) : marqués des deux côtés
+        // par le début de l'empreinte, pour qu'aucun ne passe pour l'autre
+        let display = |f: &Friend| f.alias.clone().unwrap_or_else(|| f.name.clone());
+        let mut by_skel: HashMap<String, Vec<String>> = HashMap::new();
+        for f in &self.state.friends {
+            by_skel.entry(net::skeleton(&display(f))).or_default().push(display(f));
+        }
+        let others = |skel: &str, me_too: bool, except: &str| -> Option<String> {
+            let mut v: Vec<String> = by_skel.get(skel).map(|l| l.iter().filter(|n| n.as_str() != except).cloned().collect()).unwrap_or_default();
+            if me_too && skel == my_skel {
+                v.insert(0, "vous".into());
+            }
+            (!v.is_empty()).then(|| v.join(", "))
+        };
         let mut labels = HashMap::new();
         let mut friends = Vec::new();
         for f in &self.state.friends {
             let Ok(id) = parse_id(&f.id) else { continue };
             let fp = crypto::fingerprint(id.as_bytes());
-            let label = unique_label(&labels, &f.name, &fp);
+            let shown = display(f);
+            let skel = net::skeleton(&shown);
+            let mut similar = others(&skel, true, &shown);
+            // Même nom exact chez deux amis : « others » l'a retiré, on le compte quand même
+            if similar.is_none() && by_skel.get(&skel).is_some_and(|l| l.len() > 1) {
+                similar = Some(format!("un autre ami nommé {shown}"));
+            }
+            let base = if similar.is_some() { format!("{shown} ({})", &fp[..4.min(fp.len())]) } else { shown.clone() };
+            let label = unique_label(&labels, &base, &fp);
             labels.insert(label.clone(), id);
             friends.push(FriendView {
                 id: f.id.clone(),
@@ -559,6 +717,9 @@ impl Actor {
                 status: if f.verified { KeyStatus::Verified } else { KeyStatus::Trusted },
                 safety: crypto::safety_number(&mine, id.as_bytes()),
                 fingerprint: crypto::group(&fp, 4, '-'),
+                own_name: f.name.clone(),
+                alias: f.alias.clone(),
+                similar,
             });
         }
         friends.sort_by(|a, b| b.online.cmp(&a.online).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -567,11 +728,13 @@ impl Actor {
         for r in &self.state.requests_in {
             let Ok(id) = parse_id(&r.id) else { continue };
             let fp = crypto::fingerprint(id.as_bytes());
+            let similar = others(&net::skeleton(&r.name), true, "");
+            let base = if similar.is_some() { format!("{} ({})", r.name, &fp[..4.min(fp.len())]) } else { r.name.clone() };
             let mut taken = labels.clone();
             taken.extend(rlabels.iter().map(|(k, v)| (k.clone(), *v)));
-            let label = unique_label(&taken, &r.name, &fp);
+            let label = unique_label(&taken, &base, &fp);
             rlabels.insert(label.clone(), id);
-            requests.push(RequestView { id: r.id.clone(), name: label, fingerprint: crypto::group(&fp, 4, '-') });
+            requests.push(RequestView { id: r.id.clone(), name: label, fingerprint: crypto::group(&fp, 4, '-'), similar });
         }
         let outs: Vec<(String, bool)> = self.state.requests_out.iter().map(|r| (r.name.clone(), r.delivered)).collect();
         self.friend_labels = labels;
@@ -593,22 +756,57 @@ impl Actor {
 
     fn set_status(&self, id: TransferId, status: Status, text: impl Into<String>) {
         let text = text.into();
-        self.set_view(id, |v| {
-            if status.is_final() && status != Status::Done {
+        let save = self.model(|m| {
+            let v = m.transfers.iter_mut().find(|v| v.id == id)?;
+            let was_final = v.status.is_final();
+            // Étape d'arrêt : celle d'avant le premier état final (pas celle d'un état final suivant)
+            if status.is_final() && status != Status::Done && !was_final {
                 v.stop_stage = v.status.stage();
             }
-            if status == Status::Transferring && v.started.is_none() {
+            // Vitesse mesurée depuis le dernier (re)démarrage : une pause ne la fausse pas
+            if status == Status::Transferring && v.status != Status::Transferring {
                 v.started = Some(Instant::now());
                 v.start_bytes = v.progress.load(Ordering::Relaxed);
             }
-            if status.is_final() {
+            if status.is_final() && !was_final {
                 if let Some(s) = v.started {
                     v.elapsed = Some(s.elapsed());
                 }
             }
             v.status = status;
             v.text = text;
+            if !status.is_final() {
+                return None;
+            }
+            // Historique : une entrée par transfert terminé (mise à jour si l'état final se précise)
+            let entry = store::HistoryEntry {
+                id,
+                at: now_secs(),
+                incoming: v.dir == Dir::In,
+                peer: v.peer.clone(),
+                name: v.name.clone(),
+                size: v.size,
+                folder: v.folder,
+                ok: status == Status::Done,
+                text: v.text.clone(),
+                path: if v.dir == Dir::In && status == Status::Done { v.path.clone() } else { None },
+            };
+            match m.history.iter_mut().find(|h| h.id == id) {
+                Some(h) if was_final => *h = store::HistoryEntry { at: h.at, ..entry },
+                Some(_) => return None,
+                None => {
+                    m.history.insert(0, entry);
+                    m.history.truncate(store::HISTORY_MAX);
+                }
+            }
+            Some(m.history.clone())
         });
+        // Écrit hors du verrou : l'interface n'attend pas le disque
+        if let Some(h) = save {
+            if let Err(e) = store::save_history(&self.dir, &h) {
+                journal::log(&self.dir, &format!("historique non enregistré : {e}"));
+            }
+        }
     }
 
     fn send_to(&self, peer: &EndpointId, m: Msg) -> bool {
@@ -616,6 +814,126 @@ impl Actor {
             Some(s) => s.tx.send(m).is_ok(),
             None => false,
         }
+    }
+
+    /// Copie de la liste des fichiers d'un transfert (pour reprendre après un redémarrage).
+    fn sidecar(&self, id: TransferId, out: bool) -> PathBuf {
+        self.dir.join("transferts").join(format!("{id:016x}.{}", if out { "envoi" } else { "reception" }))
+    }
+
+    /// Supprime ce qui reste d'une réception abandonnée (temporaire et liste).
+    fn discard_in(&self, id: TransferId) {
+        if let Some(d) = self.ins.get(&id).and_then(|t| t.dest.as_ref()) {
+            files::remove_part(&files::part_path(d));
+        }
+        let _ = std::fs::remove_file(self.sidecar(id, false));
+    }
+
+    /// Position de reprise d'une réception : ce qui est déjà sur le disque.
+    fn in_offset(&self, id: TransferId) -> u64 {
+        let Some(t) = self.ins.get(&id) else { return 0 };
+        let Some(dest) = t.dest.as_ref() else { return 0 };
+        match files::load_sidecar(&self.sidecar(id, false), &t.manifest_hash) {
+            Some(m) => files::resume_offset(&m, &m.local_paths(&files::part_path(dest))).min(t.size),
+            None => 0,
+        }
+    }
+
+    /// Texte d'un transfert en pause.
+    fn pause_text(&self, p: Pause, peer: &EndpointId) -> String {
+        if p.me {
+            "En pause".into()
+        } else {
+            format!("Mis en pause par {}", self.friend_label(peer))
+        }
+    }
+
+    /// Met à jour les boutons Pause / Reprendre de l'interface.
+    fn sync_pause_view(&self, id: TransferId) {
+        let (me, can) = match (self.outs.get(&id), self.ins.get(&id)) {
+            (Some(t), _) => (t.pause.me, !t.status.is_final() && matches!(t.status, Status::Transferring | Status::Interrupted | Status::Paused)),
+            (_, Some(t)) => (t.pause.me, t.accepted && !t.status.is_final()),
+            _ => (false, false),
+        };
+        self.set_view(id, |v| {
+            v.paused_me = me;
+            v.can_pause = can;
+        });
+    }
+
+    /// Réception : demande la suite à l'expéditeur (s'il est là et que personne n'a mis en pause).
+    fn request_data(&mut self, id: TransferId, text: String) {
+        let offset = self.in_offset(id);
+        let Some(t) = self.ins.get_mut(&id) else { return };
+        if !t.accepted || t.writing || t.status.is_final() || t.pause.on() {
+            return;
+        }
+        t.expect = offset;
+        t.status = Status::Accepted;
+        t.progress.store(offset, Ordering::Relaxed);
+        let from = t.from;
+        if self.send_to(&from, Msg::Accept { id, offset }) {
+            self.set_status(id, Status::Accepted, text);
+        } else {
+            if let Some(t) = self.ins.get_mut(&id) {
+                t.status = Status::Interrupted;
+            }
+            let label = self.friend_label(&from);
+            self.set_status(id, Status::Interrupted, format!("Reprendra quand {label} sera en ligne"));
+        }
+        self.sync_pause_view(id);
+    }
+
+    /// Pause (`on`) ou reprise demandée ici.
+    fn set_pause(&mut self, id: TransferId, on: bool) {
+        if let Some(t) = self.outs.get_mut(&id) {
+            if t.status.is_final() || t.pause.me == on || !matches!(t.status, Status::Transferring | Status::Interrupted | Status::Paused) {
+                return;
+            }
+            t.pause.me = on;
+            if on {
+                t.stop.halt.store(true, Ordering::SeqCst);
+            }
+            t.status = if t.pause.on() { Status::Paused } else { Status::Interrupted };
+            let (to, p) = (t.to, t.pause);
+            self.send_to(&to, Msg::Pause { id, paused: on });
+            if p.on() {
+                let text = self.pause_text(p, &to);
+                self.set_status(id, Status::Paused, text);
+            } else {
+                // Reproposé : l'ami le reprend là où il en est
+                let label = self.friend_label(&to);
+                let offer = self.outs.get(&id).map(|t| t.offer(id, true));
+                let online = offer.is_some_and(|o| self.send_to(&to, o));
+                let text = if online { format!("Reprise : en attente de {label}") } else { format!("Reprendra quand {label} sera en ligne") };
+                self.set_status(id, Status::Interrupted, text);
+            }
+        } else if let Some(t) = self.ins.get_mut(&id) {
+            if !t.accepted || t.status.is_final() || t.pause.me == on {
+                return;
+            }
+            t.pause.me = on;
+            if on {
+                t.stop.halt.store(true, Ordering::SeqCst);
+                t.status = Status::Paused;
+            }
+            let (from, p, writing) = (t.from, t.pause, t.writing);
+            self.send_to(&from, Msg::Pause { id, paused: on });
+            if p.on() {
+                if let Some(t) = self.ins.get_mut(&id) {
+                    t.status = Status::Paused;
+                }
+                let text = self.pause_text(p, &from);
+                self.set_status(id, Status::Paused, text);
+            } else if !writing {
+                let label = self.friend_label(&from);
+                self.request_data(id, format!("Reprise : {label} reprend l'envoi"));
+            }
+        } else {
+            return;
+        }
+        self.sync_pause_view(id);
+        self.save_state();
     }
 
     // -------------------------------------------------------------- Compte
@@ -737,12 +1055,14 @@ impl Actor {
         self.state.invites.retain(|i| i.expires > now);
         self.me = Some(Identity { name: name.clone(), secret: secret.clone(), id });
         let fp = crypto::fingerprint(id.as_bytes());
+        let history = store::load_history(&self.dir);
         self.model(|m| {
             m.me = Some(Me { name: name.clone(), fingerprint: crypto::group(&fp, 4, '-'), public: *id.as_bytes() });
             m.conn = ConnState::Connecting;
             m.auth_error = None;
             m.busy = false;
             m.transfers.clear();
+            m.history = history;
         });
         self.refresh_people();
         self.load_transfers();
@@ -753,15 +1073,39 @@ impl Actor {
     }
 
     fn load_transfers(&mut self) {
+        let mut keep = HashSet::new();
         for o in std::mem::take(&mut self.state.outs) {
             let Ok(to) = parse_id(&o.to) else { continue };
             if !self.is_friend(&to) {
                 continue;
             }
             let peer = self.friend_label(&to);
+            // Liste enregistrée à l'envoi (sinon : relue, pour les envois d'une ancienne version)
+            let side = self.sidecar(o.id, true);
+            let src = match std::fs::read(&side).ok().and_then(|b| files::Source::from_bytes(b, o.path.clone()).ok()) {
+                Some(s) => Ok(s),
+                None => files::scan(&o.path).and_then(|(m, _)| files::Source::new(m, o.path.clone())).inspect(|s| {
+                    let _ = store::write_atomic(&side, &s.bytes);
+                }),
+            };
             let progress = Arc::new(AtomicU64::new(0));
-            self.model(|m| m.transfers.push(new_view(o.id, Dir::Out, &peer, &o.name, o.size, progress.clone(), Status::Waiting, format!("En attente que {peer} soit en ligne"))));
-            self.outs.insert(o.id, OutT { to, path: o.path, name: o.name, size: o.size, mtime: o.mtime, progress, cancel: Default::default(), status: Status::Waiting, running: false });
+            let src = match src {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    let mut v = new_view(o.id, Dir::Out, &peer, &o.name, o.size, progress, Status::Failed, format!("Échec : {e}"));
+                    v.stop_stage = 1;
+                    self.model(|m| m.transfers.push(v));
+                    continue;
+                }
+            };
+            keep.insert(side);
+            let pause = Pause { me: o.paused, peer: false };
+            let (status, text) = if pause.me { (Status::Paused, "En pause".to_string()) } else { (Status::Waiting, format!("En attente que {peer} soit en ligne")) };
+            let mut v = new_view(o.id, Dir::Out, &peer, &o.name, o.size, progress.clone(), status, text);
+            v.folder = src.folder();
+            self.model(|m| m.transfers.push(v));
+            self.outs.insert(o.id, OutT { to, src, name: o.name, size: o.size, progress, stop: Default::default(), status, running: false, pause });
+            self.sync_pause_view(o.id);
         }
         for i in std::mem::take(&mut self.state.ins) {
             let Ok(from) = parse_id(&i.from) else { continue };
@@ -769,27 +1113,45 @@ impl Actor {
                 continue;
             }
             let peer = self.friend_label(&from);
-            let done = std::fs::metadata(files::part_path(&i.dest)).map(|m| m.len()).unwrap_or(0);
-            let progress = Arc::new(AtomicU64::new(done));
-            let mut v = new_view(i.id, Dir::In, &peer, &i.name, i.size, progress.clone(), Status::Interrupted, format!("Reprendra quand {peer} sera en ligne"));
+            let pause = Pause { me: i.paused, peer: false };
+            let (status, text) = if pause.me { (Status::Paused, "En pause".to_string()) } else { (Status::Interrupted, format!("Reprendra quand {peer} sera en ligne")) };
+            let progress = Arc::new(AtomicU64::new(0));
+            let mut v = new_view(i.id, Dir::In, &peer, &i.name, i.size, progress.clone(), status, text);
             v.path = Some(i.dest.clone());
+            v.folder = i.folder;
             self.model(|m| m.transfers.push(v));
+            keep.insert(self.sidecar(i.id, false));
             self.ins.insert(
                 i.id,
                 InT {
                     from,
                     name: i.name,
                     size: i.size,
-                    status: Status::Interrupted,
+                    folder: i.folder,
+                    manifest_hash: hex::decode(&i.manifest).ok().and_then(|b| b.try_into().ok()).unwrap_or([0; 32]),
+                    manifest_len: i.manifest_len,
+                    status,
                     accepted: true,
                     dest: Some(i.dest),
                     overwrite: i.overwrite,
-                    expect: done,
-                    progress,
-                    cancel: Default::default(),
+                    expect: 0,
+                    progress: progress.clone(),
+                    stop: Default::default(),
                     writing: false,
+                    pause,
                 },
             );
+            let done = self.in_offset(i.id);
+            progress.store(done, Ordering::Relaxed);
+            self.sync_pause_view(i.id);
+        }
+        // Listes de transferts finis ou abandonnés : supprimées
+        if let Ok(rd) = std::fs::read_dir(self.dir.join("transferts")) {
+            for e in rd.flatten() {
+                if !keep.contains(&e.path()) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
         }
         self.save_state();
     }
@@ -809,12 +1171,14 @@ impl Actor {
         store::clear_session(&self.dir);
         self.save_state();
         self.gen += 1;
+        // Arrêtés comme une coupure : ils reprendront à la prochaine connexion
         for t in self.outs.values() {
-            t.cancel.store(true, Ordering::SeqCst);
+            t.stop.halt.store(true, Ordering::SeqCst);
         }
         for t in self.ins.values() {
-            t.cancel.store(true, Ordering::SeqCst);
+            t.stop.halt.store(true, Ordering::SeqCst);
         }
+        self.preparing.clear();
         self.sessions.clear();
         if let Some(t) = self.accept_task.take() {
             t.abort();
@@ -842,6 +1206,8 @@ impl Actor {
             m.transfers.clear();
             m.invite = None;
             m.busy = false;
+            m.alerts.clear();
+            m.history.clear();
         });
     }
 
@@ -892,6 +1258,7 @@ impl Actor {
                     self.refresh_people();
                 }
             }
+            Cmd::RenameFriend { who, alias } => self.rename_friend(&who, &alias),
             Cmd::CreateInvite => self.create_invite(),
             Cmd::RevokeInvites => {
                 self.state.invites.clear();
@@ -920,10 +1287,35 @@ impl Actor {
                     }
                 }
             }
-            Cmd::Cancel(id) => self.cancel(id, true),
+            Cmd::Cancel(id) => {
+                if self.preparing.remove(&id) {
+                    self.set_status(id, Status::Cancelled, "Annulé");
+                }
+                self.cancel(id, true)
+            }
+            Cmd::ClearHistory => {
+                self.model(|m| m.history.clear());
+                if let Err(e) = store::save_history(&self.dir, &[]) {
+                    self.notice(format!("Historique non effacé : {e}"), true);
+                }
+            }
+            Cmd::Pause(id) => self.set_pause(id, true),
+            Cmd::Resume(id) => self.set_pause(id, false),
             Cmd::ClearFinished => {
+                let gone: Vec<(TransferId, bool)> = self
+                    .outs
+                    .iter()
+                    .filter(|(_, t)| t.status.is_final())
+                    .map(|(k, _)| (*k, true))
+                    .chain(self.ins.iter().filter(|(_, t)| t.status.is_final()).map(|(k, _)| (*k, false)))
+                    .collect();
+                for (id, out) in gone {
+                    let _ = std::fs::remove_file(self.sidecar(id, out));
+                }
                 self.outs.retain(|_, t| !t.status.is_final());
-                self.ins.retain(|_, t| !t.status.is_final());
+                // Une réception annulée encore en cours d'écriture reste suivie : la fin de sa
+                // tâche supprime le fichier temporaire
+                self.ins.retain(|_, t| !t.status.is_final() || t.writing);
                 self.model(|m| m.transfers.retain(|t| !t.status.is_final()));
             }
             Cmd::SaveSettings(s) => {
@@ -977,7 +1369,7 @@ impl Actor {
         let Some(pos) = self.state.requests_in.iter().position(|r| r.id == h) else { return };
         let r = self.state.requests_in.remove(pos);
         if accept {
-            self.state.friends.push(Friend { id: h, name: r.name.clone(), verified: false, addr: r.addr });
+            self.state.friends.push(Friend { id: h, name: r.name.clone(), verified: false, addr: r.addr, alias: None });
             self.retry.remove(&id);
             self.notice(format!("{} est maintenant votre ami", r.name), false);
         } else if !self.state.blocked.contains(&h) {
@@ -986,6 +1378,40 @@ impl Actor {
         self.save_state();
         self.refresh_people();
         self.tick();
+    }
+
+    /// Nom affiché choisi pour un ami : il ne doit ressembler ni à un autre ami, ni à nous.
+    fn rename_friend(&mut self, who: &str, alias: &str) {
+        let Some(id) = self.resolve_friend(who) else { return };
+        let h = id_hex(&id);
+        let alias = net::clean_name(alias);
+        if !alias.is_empty() {
+            let skel = net::skeleton(&alias);
+            let clash = self
+                .state
+                .friends
+                .iter()
+                .filter(|f| f.id != h)
+                .map(|f| f.alias.clone().unwrap_or_else(|| f.name.clone()))
+                .find(|n| net::skeleton(n) == skel)
+                .or_else(|| (net::skeleton(&self.my_name()) == skel).then(|| "votre propre nom".to_string()));
+            if let Some(other) = clash {
+                self.notice(format!("« {alias} » ressemble trop à {other} : choisissez un nom bien différent"), true);
+                return;
+            }
+        }
+        let Some(f) = self.state.friends.iter_mut().find(|f| f.id == h) else { return };
+        f.alias = (!alias.is_empty() && alias != f.name).then_some(alias);
+        self.save_state();
+        self.refresh_people();
+        // Les transferts affichent le nouveau nom
+        let label = self.friend_label(&id);
+        let ids: Vec<TransferId> = self.outs.iter().filter(|(_, t)| t.to == id).map(|(k, _)| *k).chain(self.ins.iter().filter(|(_, t)| t.from == id).map(|(k, _)| *k)).collect();
+        self.model(|m| {
+            for v in m.transfers.iter_mut().filter(|v| ids.contains(&v.id)) {
+                v.peer = label.clone();
+            }
+        });
     }
 
     fn remove_friend(&mut self, who: &str) {
@@ -1039,26 +1465,64 @@ impl Actor {
         let peer = self.resolve_friend(to).ok_or_else(|| anyhow!("Cet ami n'est plus dans votre liste"))?;
         let to = &self.friend_label(&peer);
         for path in paths {
-            let meta = std::fs::metadata(&path).map_err(|e| anyhow!("{} : {e}", path.display()))?;
-            if !meta.is_file() {
-                bail!("« {} » est un dossier : envoyez les fichiers qu'il contient (ou une archive .zip)", path.display());
-            }
-            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "fichier".into());
-            let name: String = name.chars().take(200).collect();
-            let size = meta.len();
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dossier".into());
+            let name = files::truncate_bytes(&name, 240);
             let id: TransferId = rand::random();
-            let progress = Arc::new(AtomicU64::new(0));
-            let online = self.sessions.contains_key(&peer);
-            let text = if online { format!("En attente que {to} accepte") } else { format!("En attente que {to} soit en ligne") };
-            self.model(|m| m.transfers.push(new_view(id, Dir::Out, to, &name, size, progress.clone(), Status::Waiting, text)));
-            self.outs.insert(
-                id,
-                OutT { to: peer, path: path.clone(), name: name.clone(), size, mtime: files::mtime(&path), progress, cancel: Default::default(), status: Status::Waiting, running: false },
-            );
-            self.send_to(&peer, Msg::Offer { id, name, size, resume: false });
+            // La liste des fichiers (parfois longue pour un gros dossier) est préparée à part
+            self.model(|m| m.transfers.push(new_view(id, Dir::Out, to, &name, 0, Arc::default(), Status::Waiting, "Préparation…".into())));
+            self.preparing.insert(id);
+            let tx = self.ev_tx.clone();
+            let gen = self.gen;
+            tokio::task::spawn_blocking(move || {
+                let result = std::panic::catch_unwind(|| files::scan(&path).and_then(|(m, skipped)| Ok((files::Source::new(m, path.clone())?, skipped))))
+                    .unwrap_or_else(|p| Err(anyhow!("erreur interne ({})", panic_text(&*p))));
+                let _ = tx.send(Ev::Scanned { gen, id, to: peer, path, result });
+            });
         }
-        self.save_state();
         Ok(())
+    }
+
+    /// Liste des fichiers prête : l'envoi est proposé à l'ami.
+    fn on_scanned(&mut self, id: TransferId, peer: EndpointId, path: PathBuf, result: Result<(files::Source, u64)>) {
+        if !self.preparing.remove(&id) {
+            return; // annulé entre-temps
+        }
+        let to = self.friend_label(&peer);
+        let (src, skipped) = match result {
+            Ok(r) if self.is_friend(&peer) => r,
+            Ok(_) => {
+                self.set_status(id, Status::Failed, "Cet ami n'est plus dans votre liste");
+                return;
+            }
+            Err(e) => {
+                self.notice(format!("Envoi impossible : {e}"), true);
+                self.set_status(id, Status::Failed, format!("Échec : {e}"));
+                return;
+            }
+        };
+        if skipped > 0 {
+            let n = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            self.notice(format!("« {n} » : {skipped} raccourci(s) ignoré(s) (liens vers d'autres emplacements)"), false);
+        }
+        if let Err(e) = store::write_atomic(&self.sidecar(id, true), &src.bytes) {
+            self.set_status(id, Status::Failed, format!("Échec : {e}"));
+            return;
+        }
+        let name = self.model(|m| m.transfers.iter().find(|v| v.id == id).map(|v| v.name.clone())).unwrap_or_default();
+        let size = src.manifest.total();
+        let folder = src.folder();
+        let t = OutT { to: peer, src: Arc::new(src), name, size, progress: Arc::default(), stop: Default::default(), status: Status::Waiting, running: false, pause: Pause::default() };
+        let offer = t.offer(id, false);
+        let progress = t.progress.clone();
+        self.outs.insert(id, t);
+        self.set_view(id, |v| {
+            v.size = size;
+            v.folder = folder;
+            v.progress = progress;
+        });
+        let text = if self.send_to(&peer, offer) { format!("En attente que {to} accepte") } else { format!("En attente que {to} soit en ligne") };
+        self.set_status(id, Status::Waiting, text);
+        self.save_state();
     }
 
     fn accept(&mut self, id: TransferId, dest: Option<PathBuf>) -> Result<()> {
@@ -1067,34 +1531,38 @@ impl Actor {
         if t.status != Status::Incoming {
             return Ok(());
         }
-        let overwrite = dest.is_some();
+        let folder = t.folder.is_some();
+        // Dossier reçu : jamais d'écrasement, il est placé dans le dossier choisi
+        let overwrite = dest.is_some() && !folder;
         let dest = match dest {
-            Some(p) => p,
-            None => {
+            Some(p) if !folder => p,
+            other => {
+                let dir = other.unwrap_or(dir);
                 std::fs::create_dir_all(&dir).map_err(|e| anyhow!("dossier de réception inaccessible : {e}"))?;
-                files::unique_path(&dir, &t.name)
+                files::unique_path_of(&dir, &t.name, folder)
             }
         };
+        // Deux réceptions vers le même fichier s'écriraient l'une sur l'autre
+        let part = files::part_path(&dest);
+        if self.ins.iter().any(|(k, o)| *k != id && !o.status.is_final() && o.dest.as_ref().is_some_and(|d| files::part_path(d) == part)) {
+            bail!("Un autre fichier est déjà en cours de réception à cet endroit : choisissez un autre nom");
+        }
+        let t = self.ins.get_mut(&id).ok_or_else(|| anyhow!("transfert introuvable"))?;
         if let Some(free) = dest.parent().and_then(files::free_space) {
             if free < t.size.saturating_add(64 * 1024 * 1024) {
                 bail!("Pas assez de place sur le disque pour « {} » ({} nécessaires, {} libres)", t.name, fmt_size(t.size), fmt_size(free));
             }
         }
-        // Nouveau fichier : on part de zéro, et le nom est réservé tout de suite
-        files::reserve(&dest).map_err(|e| anyhow!("impossible d'écrire dans le dossier de réception : {e}"))?;
+        // Nouvel envoi : on part de zéro, et le nom est réservé tout de suite
+        files::reserve(&dest, folder).map_err(|e| anyhow!("impossible d'écrire dans le dossier de réception : {e}"))?;
         t.overwrite = overwrite;
         t.dest = Some(dest.clone());
         t.accepted = true;
-        t.expect = 0;
-        t.status = Status::Accepted;
         let from = t.from;
+        let _ = std::fs::remove_file(self.sidecar(id, false));
         let name = self.friend_label(&from);
         self.set_view(id, |v| v.path = Some(dest));
-        if self.send_to(&from, Msg::Accept { id, offset: 0 }) {
-            self.set_status(id, Status::Accepted, format!("Accepté : {name} commence l'envoi"));
-        } else {
-            self.set_status(id, Status::Accepted, format!("Accepté : reprendra quand {name} sera en ligne"));
-        }
+        self.request_data(id, format!("Accepté : {name} commence l'envoi"));
         self.save_state();
         Ok(())
     }
@@ -1105,30 +1573,33 @@ impl Actor {
             if t.status.is_final() {
                 return;
             }
-            t.cancel.store(true, Ordering::SeqCst);
+            t.stop.cancel.store(true, Ordering::SeqCst);
             t.status = Status::Cancelled;
             let to = t.to;
             if tell {
                 self.send_to(&to, Msg::Cancel { id });
             }
+            let _ = std::fs::remove_file(self.sidecar(id, true));
             self.set_status(id, Status::Cancelled, "Annulé");
         } else if let Some(t) = self.ins.get_mut(&id) {
             if t.status.is_final() {
                 return;
             }
-            t.cancel.store(true, Ordering::SeqCst);
+            t.stop.cancel.store(true, Ordering::SeqCst);
             t.status = Status::Cancelled;
-            let (from, writing, dest) = (t.from, t.writing, t.dest.clone());
+            let (from, writing) = (t.from, t.writing);
+            // Pendant l'écriture, c'est la fin de la tâche qui fait le ménage
             if !writing {
-                if let Some(d) = dest {
-                    let _ = std::fs::remove_file(files::part_path(&d));
-                }
+                self.discard_in(id);
             }
             if tell {
                 self.send_to(&from, Msg::Cancel { id });
             }
             self.set_status(id, Status::Cancelled, "Annulé");
+        } else {
+            return;
         }
+        self.sync_pause_view(id);
         self.save_state();
     }
 
@@ -1138,6 +1609,21 @@ impl Actor {
     fn tick(&mut self) {
         let Some(ep) = self.endpoint.clone() else { return };
         let now = Instant::now();
+        // Réception arrêtée alors que l'ami est toujours là (flux coupé, messages
+        // croisés) : on redemande la suite de temps en temps plutôt que de rester bloqué
+        if now.duration_since(self.nudged) >= Duration::from_secs(15) {
+            self.nudged = now;
+            let stalled: Vec<(TransferId, EndpointId)> = self
+                .ins
+                .iter()
+                .filter(|(_, t)| t.accepted && !t.writing && !t.pause.on() && matches!(t.status, Status::Interrupted | Status::Accepted) && self.sessions.contains_key(&t.from))
+                .map(|(k, t)| (*k, t.from))
+                .collect();
+            for (id, from) in stalled {
+                let label = self.friend_label(&from);
+                self.request_data(id, format!("Reprise : {label} reprend l'envoi"));
+            }
+        }
         let mut targets: Vec<(EndpointId, PeerAddr, Msg)> = Vec::new();
         let name = self.my_name();
         let addr = self.my_addr();
@@ -1245,7 +1731,7 @@ impl Actor {
             let r = self.state.requests_out.remove(pos);
             let name = name.map(str::to_string).unwrap_or(r.name);
             self.notice(format!("{name} a accepté : vous êtes amis"), false);
-            self.state.friends.push(Friend { id: h, name, verified: true, addr: addr.unwrap_or(r.addr) });
+            self.state.friends.push(Friend { id: h, name, verified: true, addr: addr.unwrap_or(r.addr), alias: None });
             self.save_state();
             self.refresh_people();
         }
@@ -1303,7 +1789,10 @@ impl Actor {
                     self.state.requests_in.push(RequestIn { id: h, name: name.clone(), addr });
                     self.save_state();
                     self.refresh_people();
-                    self.model(|m| m.attention = true);
+                    self.model(|m| {
+                        m.attention = true;
+                        m.alerts.push((format!("{name} veut devenir votre ami"), "Ouvrez Transfert Fichier pour accepter ou refuser.".into()));
+                    });
                     self.notice(format!("{name} veut devenir votre ami"), false);
                     Self::reply_and_close(conn, send, Msg::Pending);
                 } else {
@@ -1460,19 +1949,35 @@ impl Actor {
         self.retry.remove(&peer);
         self.warned.remove(&peer);
         self.refresh_people();
-        // Propose (à nouveau) les envois en attente
-        let offers: Vec<Msg> = self
+        // Nos pauses : redites à l'ami (il a oublié les siennes à la coupure)
+        let paused: Vec<TransferId> = self
             .outs
             .iter()
-            .filter(|(_, t)| t.to == peer && !t.running && matches!(t.status, Status::Waiting | Status::Interrupted))
-            .map(|(id, t)| Msg::Offer { id: *id, name: t.name.clone(), size: t.size, resume: t.status == Status::Interrupted })
+            .filter(|(_, t)| t.to == peer && t.pause.me && !t.status.is_final())
+            .map(|(k, _)| *k)
+            .chain(self.ins.iter().filter(|(_, t)| t.from == peer && t.pause.me && !t.status.is_final()).map(|(k, _)| *k))
+            .collect();
+        for id in paused {
+            self.send_to(&peer, Msg::Pause { id, paused: true });
+        }
+        // Propose (à nouveau) les envois en attente
+        let offers: Vec<(TransferId, Msg, bool)> = self
+            .outs
+            .iter()
+            .filter(|(_, t)| t.to == peer && !t.running && !t.pause.me && matches!(t.status, Status::Waiting | Status::Interrupted | Status::Paused))
+            .map(|(id, t)| {
+                let resume = t.status != Status::Waiting;
+                (*id, t.offer(*id, resume), resume)
+            })
             .collect();
         let label = self.friend_label(&peer);
-        for o in offers {
-            if let Msg::Offer { id, resume, .. } = &o {
-                let text = if *resume { format!("Reprise : en attente de {label}") } else { format!("En attente que {label} accepte") };
-                self.set_status(*id, if *resume { Status::Interrupted } else { Status::Waiting }, text);
+        for (id, o, resume) in offers {
+            let status = if resume { Status::Interrupted } else { Status::Waiting };
+            if let Some(t) = self.outs.get_mut(&id) {
+                t.status = status;
             }
+            let text = if resume { format!("Reprise : en attente de {label}") } else { format!("En attente que {label} accepte") };
+            self.set_status(id, status, text);
             self.send_to(&peer, o);
         }
         // Réceptions acceptées pas finies : on redemande la suite (et l'ami nous dit
@@ -1480,17 +1985,11 @@ impl Actor {
         let resumes: Vec<TransferId> = self
             .ins
             .iter()
-            .filter(|(_, t)| t.from == peer && t.accepted && !t.writing && matches!(t.status, Status::Accepted | Status::Interrupted))
+            .filter(|(_, t)| t.from == peer && t.accepted && !t.writing && matches!(t.status, Status::Accepted | Status::Interrupted | Status::Paused))
             .map(|(id, _)| *id)
             .collect();
         for id in resumes {
-            let Some(t) = self.ins.get_mut(&id) else { continue };
-            let offset = t.dest.as_ref().and_then(|d| std::fs::metadata(files::part_path(d)).ok()).map(|m| m.len()).unwrap_or(0).min(t.size);
-            t.expect = offset;
-            t.status = Status::Accepted;
-            t.progress.store(offset, Ordering::Relaxed);
-            self.send_to(&peer, Msg::Accept { id, offset });
-            self.set_status(id, Status::Accepted, format!("Reprise : {label} reprend l'envoi"));
+            self.request_data(id, format!("Reprise : {label} reprend l'envoi"));
         }
     }
 
@@ -1516,6 +2015,25 @@ impl Actor {
             }
             self.set_status(id, Status::Interrupted, format!("Interrompu : reprendra quand {label} sera en ligne"));
         }
+        // Les pauses de l'ami sont oubliées : il les redira en revenant
+        let mut unpaused = Vec::new();
+        for (id, t) in self.outs.iter_mut().filter(|(_, t)| t.to == peer) {
+            t.pause.peer = false;
+            if t.status == Status::Paused && !t.pause.me {
+                t.status = Status::Interrupted;
+                unpaused.push(*id);
+            }
+        }
+        for (id, t) in self.ins.iter_mut().filter(|(_, t)| t.from == peer) {
+            t.pause.peer = false;
+            if t.status == Status::Paused && !t.pause.me && !t.writing {
+                t.status = Status::Interrupted;
+                unpaused.push(*id);
+            }
+        }
+        for id in unpaused {
+            self.set_status(id, Status::Interrupted, format!("Interrompu : reprendra quand {label} sera en ligne"));
+        }
     }
 
     fn on_peer_msg(&mut self, peer: EndpointId, sid: u64, msg: Msg) {
@@ -1524,30 +2042,56 @@ impl Actor {
         }
         let label = self.friend_label(&peer);
         match msg {
-            Msg::Offer { id, name, size, .. } => {
-                if self.outs.contains_key(&id) {
+            Msg::Offer { id, name, size, folder, manifest, manifest_len, .. } => {
+                if self.outs.contains_key(&id) || self.preparing.contains(&id) {
                     return;
                 }
-                if let Some(t) = self.ins.get_mut(&id) {
+                if let Some(t) = self.ins.get(&id) {
                     if t.from != peer {
                         return;
                     }
-                    if t.status == Status::Done {
+                    let (status, accepted, writing) = (t.status, t.accepted, t.writing);
+                    let changed = t.size != size || t.folder.is_some() != folder.is_some() || (t.manifest_hash != [0; 32] && (t.manifest_hash != manifest || t.manifest_len != manifest_len));
+                    if status == Status::Done {
                         self.send_to(&peer, Msg::Done { id });
-                    } else if t.status == Status::Declined {
+                    } else if status == Status::Declined {
                         // Notre refus s'était perdu (coupure) : on le redit
                         self.send_to(&peer, Msg::Decline { id });
-                    } else if t.status.is_final() {
+                    } else if status.is_final() {
                         self.send_to(&peer, Msg::Cancel { id });
-                    } else if t.accepted && !t.writing && !t.status.is_final() {
-                        // Reprise automatique là où on s'était arrêté
-                        let offset = t.dest.as_ref().and_then(|d| std::fs::metadata(files::part_path(d)).ok()).map(|m| m.len()).unwrap_or(0).min(t.size);
-                        t.expect = offset;
-                        t.status = Status::Accepted;
-                        t.progress.store(offset, Ordering::Relaxed);
-                        self.send_to(&peer, Msg::Accept { id, offset });
-                        self.set_status(id, Status::Accepted, format!("Reprise : {label} reprend l'envoi"));
+                    } else if changed {
+                        // Pas ce qui a été accepté : abandonné
+                        self.discard_in(id);
+                        if let Some(t) = self.ins.get_mut(&id) {
+                            t.status = Status::Failed;
+                        }
+                        self.send_to(&peer, Msg::Failed { id, reason: "proposition différente de celle acceptée".into() });
+                        self.set_status(id, Status::Failed, "Échec : l'envoi a changé depuis l'acceptation");
+                        self.sync_pause_view(id);
+                        self.save_state();
+                    } else if accepted && !writing {
+                        if let Some(t) = self.ins.get_mut(&id).filter(|t| t.manifest_hash == [0; 32]) {
+                            // Accepté avec une ancienne version (liste inconnue) : reprise de zéro
+                            t.manifest_hash = manifest;
+                            t.manifest_len = manifest_len;
+                        }
+                        // Reprise automatique là où on s'était arrêté (sauf pause)
+                        self.request_data(id, format!("Reprise : {label} reprend l'envoi"));
                     }
+                    return;
+                }
+                // Déjà reçu (ou abandonné) avant un redémarrage, mais l'ami ne l'a pas su :
+                // l'historique répond pour nous au lieu de le reproposer
+                let past = self.model(|m| m.history.iter().find(|h| h.id == id && h.incoming).map(|h| (h.ok, h.text.starts_with("Refusé"))));
+                if let Some((ok, declined)) = past {
+                    let answer = if ok {
+                        Msg::Done { id }
+                    } else if declined {
+                        Msg::Decline { id }
+                    } else {
+                        Msg::Cancel { id }
+                    };
+                    self.send_to(&peer, answer);
                     return;
                 }
                 // Un ami ne peut pas noyer l'écran sous les propositions
@@ -1557,9 +2101,20 @@ impl Actor {
                 }
                 let name = files::sanitize_name(&name);
                 let progress = Arc::new(AtomicU64::new(0));
+                let what = match folder {
+                    Some((f, _)) => format!("ce dossier ({f} fichier{})", if f > 1 { "s" } else { "" }),
+                    None => "ce fichier".into(),
+                };
+                let mut v = new_view(id, Dir::In, &label, &name, size, progress.clone(), Status::Incoming, format!("{label} veut vous envoyer {what}"));
+                v.folder = folder;
+                let alert = (format!("{label} veut vous envoyer {}", if folder.is_some() { "un dossier" } else { "un fichier" }), format!("« {name} » ({})", fmt_size(size)));
                 self.model(|m| {
-                    m.transfers.push(new_view(id, Dir::In, &label, &name, size, progress.clone(), Status::Incoming, format!("{label} veut vous envoyer ce fichier")));
+                    m.transfers.push(v);
                     m.attention = true;
+                    m.alerts.push(alert);
+                    if m.alerts.len() > 10 {
+                        m.alerts.remove(0);
+                    }
                 });
                 self.notice(format!("{label} veut vous envoyer « {name} » ({})", fmt_size(size)), false);
                 self.ins.insert(
@@ -1568,14 +2123,18 @@ impl Actor {
                         from: peer,
                         name,
                         size,
+                        folder,
+                        manifest_hash: manifest,
+                        manifest_len,
                         status: Status::Incoming,
                         accepted: false,
                         dest: None,
                         overwrite: false,
                         expect: 0,
                         progress,
-                        cancel: Default::default(),
+                        stop: Default::default(),
                         writing: false,
+                        pause: Pause::default(),
                     },
                 );
             }
@@ -1595,7 +2154,9 @@ impl Actor {
                     self.send_to(&peer, Msg::Cancel { id });
                     return;
                 }
-                if t.running || !matches!(t.status, Status::Waiting | Status::Interrupted) {
+                // En pause de notre côté : l'ami l'apprend par notre message de pause
+                // (Transferring sans tâche : tout envoyé, mais l'ami redemande, il n'a donc pas fini)
+                if t.running || t.pause.me || !matches!(t.status, Status::Waiting | Status::Interrupted | Status::Paused | Status::Transferring) {
                     return;
                 }
                 if offset > t.size {
@@ -1605,22 +2166,70 @@ impl Actor {
                     self.save_state();
                     return;
                 }
+                // Une demande d'envoi vaut fin de la pause de l'ami
+                t.pause.peer = false;
                 t.running = true;
                 t.status = Status::Transferring;
-                t.cancel.store(false, Ordering::SeqCst);
-                let (path, size, mtime, progress, cancel) = (t.path.clone(), t.size, t.mtime, t.progress.clone(), t.cancel.clone());
+                t.stop.reset();
+                let (src, progress, stop) = (t.src.clone(), t.progress.clone(), t.stop.clone());
                 let ev = self.net_ev();
-                tokio::spawn(async move {
-                    let result = files::send_file(conn, id, path, offset, size, mtime, progress, cancel).await;
-                    ev(NetEv::OutEnded { id, result });
-                });
+                spawn_guarded(files::send(conn, id, src, offset, progress, stop), move |result| ev(NetEv::OutEnded { id, result }));
                 self.set_status(id, Status::Transferring, format!("Envoi à {label}"));
+                self.sync_pause_view(id);
+            }
+            Msg::Pause { id, paused } => {
+                if let Some(t) = self.outs.get_mut(&id).filter(|t| t.to == peer && !t.status.is_final()) {
+                    t.pause.peer = paused;
+                    if paused {
+                        t.stop.halt.store(true, Ordering::SeqCst);
+                        t.status = Status::Paused;
+                    } else if !t.pause.on() && t.status == Status::Paused {
+                        // L'ami demandera la suite lui-même
+                        t.status = Status::Interrupted;
+                    }
+                    let (p, status) = (t.pause, t.status);
+                    let text = if p.on() { self.pause_text(p, &peer) } else { format!("Reprise : en attente de {label}") };
+                    if status != Status::Transferring {
+                        self.set_status(id, status, text);
+                    }
+                    self.sync_pause_view(id);
+                } else if let Some(t) = self.ins.get_mut(&id).filter(|t| t.from == peer && t.accepted && !t.status.is_final()) {
+                    t.pause.peer = paused;
+                    if paused {
+                        t.stop.halt.store(true, Ordering::SeqCst);
+                        t.status = Status::Paused;
+                    }
+                    let (p, writing) = (t.pause, t.writing);
+                    if p.on() {
+                        let text = self.pause_text(p, &peer);
+                        self.set_status(id, Status::Paused, text);
+                    } else if !writing {
+                        self.request_data(id, format!("Reprise : {label} reprend l'envoi"));
+                    }
+                    self.sync_pause_view(id);
+                }
+            }
+            Msg::Failed { id, reason } => {
+                if let Some(t) = self.outs.get_mut(&id).filter(|t| t.to == peer && !t.status.is_final()) {
+                    t.stop.cancel.store(true, Ordering::SeqCst);
+                    t.status = Status::Failed;
+                    let _ = std::fs::remove_file(self.sidecar(id, true));
+                    self.notice(format!("Envoi à {label} échoué : {reason}"), true);
+                    self.set_status(id, Status::Failed, format!("Échec chez {label} : {reason}"));
+                    self.sync_pause_view(id);
+                    self.save_state();
+                } else if self.ins.get(&id).is_some_and(|t| t.from == peer && !t.status.is_final()) {
+                    self.cancel(id, false);
+                    self.set_status(id, Status::Failed, format!("Échec chez {label} : {reason}"));
+                }
             }
             Msg::Decline { id } => {
                 if let Some(t) = self.outs.get_mut(&id) {
                     if t.to == peer && !t.status.is_final() {
                         t.status = Status::Declined;
+                        let _ = std::fs::remove_file(self.sidecar(id, true));
                         self.set_status(id, Status::Declined, format!("{label} a refusé"));
+                        self.sync_pause_view(id);
                         self.save_state();
                     }
                 }
@@ -1639,7 +2248,9 @@ impl Actor {
                     if t.to == peer && !t.status.is_final() {
                         t.status = Status::Done;
                         t.progress.store(t.size, Ordering::Relaxed);
-                        self.set_status(id, Status::Done, format!("Reçu par {label}"));
+                        let _ = std::fs::remove_file(self.sidecar(id, true));
+                        self.set_status(id, Status::Done, format!("Reçu et vérifié par {label}"));
+                        self.sync_pause_view(id);
                         self.save_state();
                     }
                 }
@@ -1666,8 +2277,9 @@ impl Actor {
     /// Flux de données entrant : n'est lu que s'il correspond à un transfert accepté.
     fn on_data(&mut self, peer: EndpointId, sid: u64, id: TransferId, offset: u64, mut stream: RecvStream) {
         let ok_session = self.sessions.get(&peer).is_some_and(|s| s.sid == sid);
+        let sidecar = self.sidecar(id, false);
         let Some(t) = self.ins.get_mut(&id).filter(|t| {
-            ok_session && t.from == peer && t.accepted && !t.writing && t.status == Status::Accepted && t.expect == offset && t.dest.is_some()
+            ok_session && t.from == peer && t.accepted && !t.writing && !t.pause.on() && t.status == Status::Accepted && t.expect == offset && t.dest.is_some()
         }) else {
             // Données non sollicitées : refusées sans rien écrire
             let _ = stream.stop(1u32.into());
@@ -1675,15 +2287,22 @@ impl Actor {
         };
         t.writing = true;
         t.status = Status::Transferring;
-        t.cancel.store(false, Ordering::SeqCst);
+        t.stop.reset();
         let dest = t.dest.clone().unwrap();
-        let (size, overwrite, progress, cancel) = (t.size, t.overwrite, t.progress.clone(), t.cancel.clone());
-        let part = files::part_path(&dest);
+        let target = files::Target {
+            part: files::part_path(&dest),
+            dest,
+            sidecar,
+            overwrite: t.overwrite,
+            folder: t.folder.is_some(),
+            counts: t.folder,
+            size: t.size,
+            manifest_hash: t.manifest_hash,
+            manifest_len: t.manifest_len,
+        };
+        let (progress, stop) = (t.progress.clone(), t.stop.clone());
         let ev = self.net_ev();
-        tokio::spawn(async move {
-            let result = files::recv_file(stream, part, dest, overwrite, offset, size, progress, cancel).await;
-            ev(NetEv::InEnded { id, result });
-        });
+        spawn_guarded(files::receive(stream, target, offset, progress, stop), move |result| ev(NetEv::InEnded { id, result }));
         let label = self.friend_label(&peer);
         self.set_status(id, Status::Transferring, format!("Réception depuis {label}"));
     }
@@ -1705,35 +2324,48 @@ impl Actor {
             }
             Ok(SendEnd::Sent) => self.set_status(id, Status::Transferring, format!("Envoyé : {label} termine l'enregistrement")),
             Ok(SendEnd::Stopped) => {
-                if let Some(t) = self.outs.get_mut(&id) {
-                    t.status = Status::Interrupted;
-                }
-                if self.sessions.contains_key(&peer) {
-                    let (name, size) = self.outs.get(&id).map(|t| (t.name.clone(), t.size)).unwrap();
-                    self.send_to(&peer, Msg::Offer { id, name, size, resume: true });
-                    self.set_status(id, Status::Interrupted, format!("Reprise : en attente de {label}"));
+                let Some(t) = self.outs.get_mut(&id) else { return };
+                let p = t.pause;
+                if p.on() {
+                    t.status = Status::Paused;
+                    let text = self.pause_text(p, &peer);
+                    self.set_status(id, Status::Paused, text);
                 } else {
-                    self.set_status(id, Status::Interrupted, format!("Interrompu : reprendra quand {label} sera en ligne"));
+                    t.status = Status::Interrupted;
+                    let offer = t.offer(id, true);
+                    if self.send_to(&peer, offer) {
+                        self.set_status(id, Status::Interrupted, format!("Reprise : en attente de {label}"));
+                    } else {
+                        self.set_status(id, Status::Interrupted, format!("Interrompu : reprendra quand {label} sera en ligne"));
+                    }
                 }
             }
             Err(e) => {
                 if let Some(t) = self.outs.get_mut(&id) {
                     t.status = Status::Failed;
                 }
-                self.send_to(&peer, Msg::Cancel { id });
+                let _ = std::fs::remove_file(self.sidecar(id, true));
+                self.send_to(&peer, Msg::Failed { id, reason: files::truncate_bytes(&e.to_string(), 280) });
+                self.notice(format!("Envoi à {label} échoué : {e}"), true);
                 self.set_status(id, Status::Failed, format!("Échec : {e}"));
             }
         }
+        self.sync_pause_view(id);
         self.save_state();
     }
 
     fn on_in_ended(&mut self, id: TransferId, result: Result<RecvEnd>) {
         let Some(t) = self.ins.get_mut(&id) else { return };
         t.writing = false;
-        let peer = t.from;
-        let dest = t.dest.clone();
+        let (peer, status, pause) = (t.from, t.status, t.pause);
         let label = self.friend_label(&peer);
         match result {
+            // Annulé pendant l'écriture : le ménage se fait maintenant
+            _ if status.is_final() => {
+                if status != Status::Done {
+                    self.discard_in(id);
+                }
+            }
             Ok(RecvEnd::Done(path)) => {
                 if let Some(t) = self.ins.get_mut(&id) {
                     t.status = Status::Done;
@@ -1741,39 +2373,42 @@ impl Actor {
                 }
                 self.send_to(&peer, Msg::Done { id });
                 self.set_view(id, |v| v.path = Some(path.clone()));
-                self.set_status(id, Status::Done, format!("Reçu de {label}"));
-                let _ = dest;
-                {
-                    let d = path;
-                    let name = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    self.notice(format!("« {name} » reçu de {label}"), false);
-                    self.model(|m| m.just_received.push(d));
+                self.set_status(id, Status::Done, format!("Reçu de {label} et vérifié"));
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                self.notice(format!("« {name} » reçu de {label}"), false);
+                self.model(|m| m.just_received.push(path));
+            }
+            Ok(RecvEnd::Interrupted) if pause.on() => {
+                if let Some(t) = self.ins.get_mut(&id) {
+                    t.status = Status::Paused;
                 }
+                let text = self.pause_text(pause, &peer);
+                self.set_status(id, Status::Paused, text);
             }
             Ok(RecvEnd::Interrupted) => {
                 if let Some(t) = self.ins.get_mut(&id) {
-                    if !t.status.is_final() {
-                        t.status = Status::Interrupted;
-                        self.set_status(id, Status::Interrupted, format!("Interrompu : reprendra automatiquement avec {label}"));
-                    }
+                    t.status = Status::Interrupted;
+                }
+                if self.sessions.contains_key(&peer) && status == Status::Paused {
+                    // La pause a été levée pendant l'arrêt : on redemande la suite tout de suite
+                    self.request_data(id, format!("Reprise : {label} reprend l'envoi"));
+                } else {
+                    self.set_status(id, Status::Interrupted, format!("Interrompu : reprendra automatiquement avec {label}"));
                 }
             }
-            Ok(RecvEnd::Cancelled) => {
-                if let Some(d) = dest {
-                    let _ = std::fs::remove_file(files::part_path(&d));
-                }
-            }
+            Ok(RecvEnd::Cancelled) => self.discard_in(id),
             Err(e) => {
                 if let Some(t) = self.ins.get_mut(&id) {
                     t.status = Status::Failed;
                 }
-                if let Some(d) = dest {
-                    let _ = std::fs::remove_file(files::part_path(&d));
-                }
-                self.send_to(&peer, Msg::Cancel { id });
+                self.discard_in(id);
+                let reason = files::truncate_bytes(&e.to_string(), 280);
+                self.send_to(&peer, Msg::Failed { id, reason });
+                self.notice(format!("Réception depuis {label} échouée : {e}"), true);
                 self.set_status(id, Status::Failed, format!("Échec : {e}"));
             }
         }
+        self.sync_pause_view(id);
         self.save_state();
     }
 
@@ -1782,6 +2417,11 @@ impl Actor {
     fn on_event(&mut self, e: Ev) {
         match e {
             Ev::Derived { kind, result } => self.on_derived(kind, result),
+            Ev::Scanned { gen, id, to, path, result } => {
+                if gen == self.gen && self.me.is_some() {
+                    self.on_scanned(id, to, path, result);
+                }
+            }
             Ev::Net { gen, ev } => {
                 if gen != self.gen || self.me.is_none() {
                     // Événement d'une session fermée : on libère ce qu'il contient
@@ -1829,6 +2469,9 @@ fn new_view(id: TransferId, dir: Dir, peer: &str, name: &str, size: u64, progres
         started: None,
         elapsed: None,
         start_bytes: 0,
+        folder: None,
+        paused_me: false,
+        can_pause: false,
     }
 }
 

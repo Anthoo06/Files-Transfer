@@ -122,3 +122,80 @@ fn nom_de_compte_piege_refuse() {
     shutdown(&[&c]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Quelqu'un prend un nom qui ressemble à celui d'un ami : la demande est
+/// signalée, les deux noms sont distingués, et on peut renommer l'imitateur.
+#[test]
+fn noms_qui_se_ressemblent() {
+    let root = temp_dir("sosies");
+    let alice = client(&root, "alice");
+    let bob = client(&root, "bob");
+    let faux = client(&root, "faux");
+    register(&alice, "alice");
+    register(&bob, "bob");
+    register(&faux, "B0b");
+    befriend(&alice, "alice", &bob, "bob");
+
+    let link = new_link(&alice);
+    faux.send(Cmd::AddFriend(link));
+    wait(&alice, "demande du faux", 20, |m| m.requests_in.len() == 1);
+    {
+        let m = alice.model.lock().unwrap();
+        let r = &m.requests_in[0];
+        assert_eq!(r.similar.as_deref(), Some("bob"), "la demande doit être signalée");
+        assert!(r.name.starts_with("B0b (") && r.name != "B0b", "{}", r.name);
+    }
+    let rid = alice.model.lock().unwrap().requests_in[0].id.clone();
+    alice.send(Cmd::RespondRequest { user: rid.clone(), accept: true });
+    wait(&alice, "deux amis", 20, |m| m.friends.len() == 2);
+    {
+        let m = alice.model.lock().unwrap();
+        assert!(m.friends.iter().all(|f| f.similar.is_some() && f.name.contains(" (")), "les deux sont marqués : {:?}", m.friends.iter().map(|f| &f.name).collect::<Vec<_>>());
+    }
+    // Un nom qui ressemble encore à bob est refusé ; un nom bien différent est accepté
+    alice.send(Cmd::RenameFriend { who: rid.clone(), alias: "Bôb".into() });
+    wait(&alice, "nom refusé", 10, |m| has_notice(m, true, "ressemble trop"));
+    alice.send(Cmd::RenameFriend { who: rid.clone(), alias: "Imitateur".into() });
+    wait(&alice, "renommé", 10, |m| m.friends.iter().any(|f| f.name == "Imitateur" && f.own_name == "B0b"));
+    {
+        let m = alice.model.lock().unwrap();
+        assert!(m.friends.iter().all(|f| f.similar.is_none()), "plus de confusion possible");
+        assert!(m.friends.iter().any(|f| f.name == "bob"));
+    }
+    shutdown(&[&alice, &bob, &faux]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Deux réceptions enregistrées au même endroit choisi à la main : la seconde est
+/// refusée (avant, elles écrivaient dans le même fichier temporaire).
+#[test]
+fn meme_destination_refusee() {
+    let root = temp_dir("memedest");
+    let alice = client(&root, "alice");
+    let bob = client(&root, "bob");
+    register(&alice, "alice");
+    register(&bob, "bob");
+    befriend(&alice, "alice", &bob, "bob");
+
+    let (d1, d2) = (root.join("a"), root.join("b"));
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
+    let (f1, f2) = (d1.join("film.mkv"), d2.join("autre.mkv"));
+    make_file(&f1, 40 * 1024 * 1024);
+    make_file(&f2, 40 * 1024 * 1024);
+    alice.send(Cmd::Send { to: "bob".into(), paths: vec![f1.clone(), f2.clone()] });
+    wait(&bob, "deux offres", 20, |m| m.transfers.iter().filter(|t| t.status == Status::Incoming).count() == 2);
+    let ids: Vec<u64> = bob.model.lock().unwrap().transfers.iter().map(|t| t.id).collect();
+    let dest = recus(&root, "bob").join("choisi.mkv");
+    std::fs::create_dir_all(recus(&root, "bob")).unwrap();
+    bob.send(Cmd::Accept { id: ids[0], dest: Some(dest.clone()) });
+    bob.send(Cmd::Accept { id: ids[1], dest: Some(dest.clone()) });
+    wait(&bob, "second refusé", 20, |m| has_notice(m, true, "déjà en cours de réception"));
+    wait(&bob, "premier reçu", 60, |m| m.transfers.iter().any(|t| t.id == ids[0] && t.status == Status::Done));
+    assert_eq!(bob.model.lock().unwrap().transfers.iter().find(|t| t.id == ids[1]).unwrap().status, Status::Incoming, "le second attend un autre choix");
+    let want = if alice.model.lock().unwrap().transfers.iter().any(|t| t.id == ids[0] && t.name == "film.mkv") { hash_file(&f1) } else { hash_file(&f2) };
+    assert_eq!(hash_file(&dest), want, "contenu intact");
+
+    shutdown(&[&alice, &bob]);
+    let _ = std::fs::remove_dir_all(&root);
+}

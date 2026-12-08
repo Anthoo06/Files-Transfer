@@ -27,6 +27,10 @@ struct Demo {
 }
 
 impl eframe::App for Demo {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.app.logic(ctx, frame);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         {
@@ -205,8 +209,16 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
         shot(&format!("{}-{name}.png", i + 6));
     }
 
+    // Fermeture pendant le gros envoi : l'application demande confirmation,
+    // et la mise en veille est retenue
+    set(&|s| s.quit = true);
+    std::thread::sleep(Duration::from_millis(800));
+    shot("10-fermeture.png");
+    if let Ok(o) = std::process::Command::new("powercfg").arg("/requests").output() {
+        println!("powercfg : {}", String::from_utf8_lossy(&o.stdout));
+    }
+    // Les autres partent : plus rien en cours, la fenêtre se ferme
     for c in [&bob, &chloe] {
         c.send(Cmd::Shutdown);
     }
-    set(&|s| s.quit = true);
 }

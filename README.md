@@ -3,6 +3,8 @@
 Application de bureau pour envoyer des fichiers de n'importe quelle taille à vos amis, **directement de PC à PC**, chiffrés de bout en bout. Aucun serveur à installer, aucune inscription en ligne.
 (L'ancienne version web Node.js est dans `web/`.)
 
+> **Premier lancement : Windows peut afficher « Windows a protégé votre ordinateur ».** C'est normal : l'application n'est pas signée (un certificat de signature est payant). Cliquez sur **Informations complémentaires**, puis **Exécuter quand même**. Le message n'apparaît qu'une fois. Les mises à jour, elles, sont vérifiées par l'application (taille et empreinte SHA-256).
+
 | Dossier | Rôle |
 |---|---|
 | `crates/proto` | Mot de passe (Argon2id), clé d'identité chiffrée, empreintes, lien d'ami chiffré |
@@ -15,7 +17,19 @@ Application de bureau pour envoyer des fichiers de n'importe quelle taille à vo
 1. Chacun lance l'application et crée son compte : il reste **sur son PC** (clé d'identité chiffrée par le mot de passe). « Rester connecté » garde la session 30 jours, même après fermeture (protégée par Windows).
 2. Pour ajouter un ami : **Créer mon lien d'ami**, l'envoyer (Discord, SMS…). L'ami le colle dans **Ajouter un ami**, vous acceptez sa demande. C'est fait pour toujours.
 3. On voit quand ses amis sont en ligne. On choisit un ami et des fichiers : **rien ne part avant que l'ami accepte**. Il choisit où enregistrer, voit la progression et la vitesse.
-4. Si l'ami est hors ligne, l'envoi attend (même après redémarrage) et part dès que vous êtes tous les deux en ligne. Une coupure en cours de route reprend là où elle s'était arrêtée.
+4. On peut envoyer des fichiers **ou des dossiers entiers** : l'arborescence est recréée à l'identique (sous-dossiers, dossiers vides, noms, dates de modification, attributs lecture seule et caché). À la fin, une empreinte BLAKE3 de tout le contenu est comparée des deux côtés : « terminé, vérifié » garantit que chaque octet est identique. Un fichier modifié pendant l'envoi fait échouer le transfert plutôt que de livrer un mélange.
+5. Un bouton **Pause** arrête un transfert sans l'annuler (pour libérer la connexion) ; **Reprendre** le relance là où il s'était arrêté, même après avoir fermé l'application.
+6. Si l'ami est hors ligne, l'envoi attend (même après redémarrage) et part dès que vous êtes tous les deux en ligne. Une coupure en cours de route reprend là où elle s'était arrêtée.
+
+### Confort
+
+- **Notifications Windows** quand un ami veut vous envoyer quelque chose ou vous demande en ami (désactivables dans **Paramètres › Windows** ; masquées par Windows en mode « Ne pas déranger »).
+- **Démarrer avec Windows** (désactivé par défaut) : l'application s'ouvre réduite à l'ouverture de session.
+- **Pas de mise en veille** pendant qu'un transfert avance (l'écran peut s'éteindre, le PC ne s'endort pas).
+- **Fermer pendant un transfert** demande confirmation : réduire la fenêtre le laisse continuer.
+- **Historique** des envois et réceptions (bouton horloge), avec recherche et accès au dossier reçu.
+- **Noms qui se ressemblent** (« bob » / « B0b ») : signalés par ⚠ et distingués par le début de l'empreinte ; on peut donner à chaque ami un nom à soi. Sans serveur central, deux personnes peuvent choisir le même pseudo : c'est la clé de l'appareil, pas le nom, qui identifie un ami.
+- **Rapport de plantage** : en cas de plantage, un rapport est écrit dans le dossier de configuration (lien dans **Paramètres**) ; il reste sur votre PC.
 
 ### Réseau
 
@@ -62,6 +76,8 @@ cargo test --workspace
 |---|---|
 | `crates/core/tests/amis_et_transferts.rs` | Ajout par lien avec acceptation obligatoire, transfert vérifié par empreinte, refus, envoi à un ami hors ligne (avec redémarrage de l'application), coupure à 20 % puis reprise au bon endroit, liens abîmés, inventés, refusés ou désactivés |
 | `crates/core/tests/securite.rs` | Programme pirate qui parle le protocole : un inconnu ne peut rien proposer ; même un ami ne peut rien écrire avant acceptation, ni à une mauvaise position, ni plus que prévu ; noms de fichiers piégés nettoyés |
+| `crates/core/tests/dossiers.rs` | Dossier recréé à l'identique (contenu, dates, attributs, dossiers vides), pause puis reprise, coupure et redémarrage au milieu d'un dossier, fichier modifié pendant l'envoi refusé |
+| `crates/core/tests/correctifs.rs` | Corrections de bugs, dont les noms d'amis qui se ressemblent |
 | `crates/core/tests/memoire.rs` (manuel) | 3 × 1 Go : la mémoire reste stable |
 | `crates/core/tests/internet.rs` (manuel) | Vrai réseau : relais, annuaire (ami retrouvé par sa seule clé), transfert |
 
@@ -86,12 +102,12 @@ Le dépôt doit être **public** pour que l'application puisse télécharger les
 
 ### Publier une nouvelle version
 
-1. Augmenter `version` dans `Cargo.toml` (ex. `1.1.0` → `1.2.0`).
+1. Augmenter `version` dans `Cargo.toml` (ex. `1.2.0` → `1.3.0`).
 2. Valider puis pousser une étiquette du même numéro :
 
    ```powershell
-   git commit -am "Version 1.2.0"
-   git tag v1.2.0
+   git commit -am "Version 1.3.0"
+   git tag v1.3.0
    git push origin main --tags
    ```
 

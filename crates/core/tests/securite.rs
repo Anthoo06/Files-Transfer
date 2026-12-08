@@ -14,6 +14,14 @@ use proto::link::{FriendLink, PeerAddr};
 use tf_core::net::{self, Msg};
 use tf_core::{Cmd, Status};
 
+/// Proposition d'un fichier seul, avec sa liste sérialisée.
+fn offer(id: u64, name: &str, size: u64, resume: bool) -> (Msg, Vec<u8>) {
+    use tf_core::files::{Entry, Manifest, Source, ROOT};
+    let m = Manifest { folder: false, mtime_ns: 0, entries: vec![Entry { parent: ROOT, name: name.into(), dir: false, size, mtime_ns: 0, attrs: 0 }] };
+    let src = Source::new(m, std::path::PathBuf::new()).unwrap();
+    (Msg::Offer { id, name: name.into(), size, resume, folder: None, manifest: src.hash, manifest_len: src.bytes.len() as u32 }, src.bytes)
+}
+
 async fn attacker() -> Endpoint {
     Endpoint::builder(presets::Minimal)
         .relay_mode(RelayMode::Disabled)
@@ -50,7 +58,7 @@ fn attaques_bloquees() {
         assert_eq!(reply, Some(Msg::Declined));
 
         // 2. Inconnu qui propose directement un fichier : connexion coupée, rien n'apparaît
-        let (_c, _s, _r, reply) = hello(&ep, &link, Msg::Offer { id: 1, name: "virus.exe".into(), size: 10, resume: false }).await;
+        let (_c, _s, _r, reply) = hello(&ep, &link, offer(1, "virus.exe", 10, false).0).await;
         assert_eq!(reply, None);
 
         // 3. Demande d'ami avec un jeton inventé : refusée
@@ -84,21 +92,21 @@ fn attaques_bloquees() {
         u.write_all(&net::data_header(999, 0)).await.unwrap();
         let _ = u.write_all(&[0xAA; 64 * 1024]).await;
         // b) Proposition, puis données envoyées sans attendre l'acceptation
-        net::write_msg(&mut ctrl, &Msg::Offer { id: 42, name: "document.pdf".into(), size: 1_000_000, resume: false }).await.unwrap();
+        net::write_msg(&mut ctrl, &offer(42, "document.pdf", 1_000_000, false).0).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         let mut u2 = conn.open_uni().await.unwrap();
         u2.write_all(&net::data_header(42, 0)).await.unwrap();
         let _ = u2.write_all(&[0xBB; 256 * 1024]).await;
         let _ = u2.finish();
         // c) Proposition qui se fait passer pour une reprise (« déjà accepté »)
-        net::write_msg(&mut ctrl, &Msg::Offer { id: 43, name: "reprise.bin".into(), size: 1000, resume: true }).await.unwrap();
+        net::write_msg(&mut ctrl, &offer(43, "reprise.bin", 1000, true).0).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         let mut u3 = conn.open_uni().await.unwrap();
         u3.write_all(&net::data_header(43, 0)).await.unwrap();
         let _ = u3.write_all(&[0xCC; 1000]).await;
         let _ = u3.finish();
         // d) Nom de fichier piégé
-        net::write_msg(&mut ctrl, &Msg::Offer { id: 44, name: "..\\..\\Windows\\evil.dll".into(), size: 10, resume: false }).await.unwrap();
+        net::write_msg(&mut ctrl, &offer(44, "..\\..\\Windows\\evil.dll", 10, false).0).await.unwrap();
         tokio::time::sleep(Duration::from_millis(800)).await;
     });
 
@@ -124,14 +132,18 @@ fn attaques_bloquees() {
         let _ = bad.write_all(&[0xDD; 500]).await;
         let _ = bad.finish();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        // Bonne position, mais plus de données qu'annoncé : refusé
-        let mut over = conn.open_uni().await.unwrap();
-        over.write_all(&net::data_header(43, 0)).await.unwrap();
-        let _ = over.write_all(&[0xEE; 5000]).await;
-        let _ = over.finish();
+        // Bonne position et bonne liste, mais contenu qui ne correspond pas à l'empreinte annoncée
+        let bytes = offer(43, "reprise.bin", 1000, true).1;
+        let mut bad = conn.open_uni().await.unwrap();
+        bad.write_all(&net::data_header(43, 0)).await.unwrap();
+        bad.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
+        bad.write_all(&bytes).await.unwrap();
+        let _ = bad.write_all(&[0xEE; 1000]).await;
+        let _ = bad.write_all(&[0x11; 32]).await;
+        let _ = bad.finish();
         tokio::time::sleep(Duration::from_millis(800)).await;
     });
-    wait(&alice, "trop de données refusées", 10, |m| m.transfers.iter().any(|t| t.id == id && t.status == Status::Failed));
+    wait(&alice, "contenu falsifié refusé", 10, |m| m.transfers.iter().any(|t| t.id == id && t.status == Status::Failed && t.text.contains("vérification")));
     assert!(list_files(&recus(&root, "alice")).is_empty(), "un fichier refusé ne laisse rien sur le disque");
 
     shutdown(&[&alice]);

@@ -3,6 +3,7 @@
 //! Toute la logique (réseau, chiffrement, fichiers) est dans `tf-core` :
 //! l'interface lit le `Model` partagé et envoie des `Cmd`.
 
+pub mod notify;
 pub mod theme;
 pub mod update;
 
@@ -21,6 +22,7 @@ const NOTICE_SECS: f32 = 6.0;
 pub fn run() -> eframe::Result {
     let config_dir = std::env::var_os("TF_CONFIG").map(PathBuf::from).unwrap_or_else(tf_core::store::default_config_dir);
     // Une seule fenêtre à la fois : deux copies écriraient l'une sur l'autre
+    install_crash_hook(config_dir.clone());
     // Juste après une mise à jour, l'ancienne version finit de se fermer : on l'attend
     let after_update = std::env::args().any(|a| a == update::AFTER_UPDATE);
     let mut lock = single_instance(&config_dir);
@@ -39,6 +41,10 @@ pub fn run() -> eframe::Result {
             .show();
         return Ok(());
     };
+    // Lancement au démarrage : chemin remis à jour (l'application a pu être déplacée)
+    if Settings::load(&config_dir).start_with_windows {
+        let _ = notify::set_autostart(true);
+    }
     eframe::run_native(
         "Transfert Fichier",
         native_options(),
@@ -48,6 +54,21 @@ pub fn run() -> eframe::Result {
             Ok(Box::new(App::new(&cc.egui_ctx, core)))
         }),
     )
+}
+
+/// Tout plantage écrit un rapport (message, endroit, pile d'appels) dans le dossier de configuration.
+fn install_crash_hook(config_dir: PathBuf) {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current().name().unwrap_or("sans nom").to_string();
+        let message = tf_core::panic_text(info.payload());
+        let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let trace = std::backtrace::Backtrace::force_capture();
+        let what = format!("Fil d'exécution : {thread}\nErreur : {message}\nEndroit : {place}\n\nPile d'appels :\n{trace}");
+        tf_core::journal::crash_report(&config_dir, update::VERSION, &what);
+        tf_core::journal::log(&config_dir, &format!("PLANTAGE ({thread}) : {message} à {place}"));
+        default(info);
+    }));
 }
 
 /// Fichier verrou tenu ouvert (sans partage) pendant toute la vie de l'application.
@@ -69,9 +90,11 @@ fn single_instance(dir: &Path) -> Option<std::fs::File> {
 }
 
 pub fn native_options() -> eframe::NativeOptions {
+    let icon = egui::IconData { rgba: notify::icon_rgba(64), width: 64, height: 64 };
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Transfert Fichier")
+            .with_icon(Arc::new(icon))
             .with_inner_size([1060.0, 720.0])
             .with_min_inner_size([820.0, 560.0])
             .with_drag_and_drop(true),
@@ -95,6 +118,9 @@ struct View {
     invite: Option<(String, u64)>,
     notices: Vec<(String, bool, f32)>,
     settings: Settings,
+    fatal: Option<String>,
+    /// Copié seulement quand la fenêtre d'historique est ouverte
+    history: Vec<tf_core::HistoryEntry>,
 }
 
 // ------------------------------------------------------------------ Application
@@ -117,12 +143,26 @@ pub struct App {
     pending: Vec<PathBuf>,
     details: Option<String>,
     confirm_remove: Option<String>,
+    /// Nom affiché en cours de saisie (ami concerné, texte)
+    rename: Option<(String, String)>,
     // Paramètres
     settings_open: bool,
     draft: Option<Settings>,
     pwd_old: String,
     pwd_new: String,
     updates: Option<update::Updater>,
+    // Historique
+    history_open: bool,
+    history_filter: String,
+    confirm_clear_history: bool,
+    /// Notifications Windows (absentes en démonstration)
+    notifier: Option<notify::Notifier>,
+    /// Veille du PC retenue (transfert en cours)
+    awake: bool,
+    /// Fermeture demandée pendant un transfert : on demande confirmation
+    confirm_close: bool,
+    /// Fermeture confirmée : on ne redemande plus
+    close_ok: bool,
 }
 
 impl App {
@@ -133,7 +173,16 @@ impl App {
             let c = ctx.clone();
             update::Updater::start(Arc::new(move || c.request_repaint()))
         });
-        App {
+        // Lancée par Windows à l'ouverture de session : discrète, dans la barre des tâches
+        if std::env::args().any(|a| a == notify::STARTUP_ARG) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        let notifier = std::env::var_os("TF_SANS_MAJ").is_none().then(|| {
+            let c = ctx.clone();
+            notify::Notifier::start(Arc::new(move || c.request_repaint()))
+        });
+        let app = App {
+            notifier,
             updates,
             core,
             p: Palette::of(Theme::Horizon),
@@ -149,18 +198,28 @@ impl App {
             pending: Vec::new(),
             details: None,
             confirm_remove: None,
+            rename: None,
             settings_open: false,
             draft: None,
             pwd_old: String::new(),
             pwd_new: String::new(),
+            history_open: false,
+            history_filter: String::new(),
+            confirm_clear_history: false,
+            awake: false,
+            confirm_close: false,
+            close_ok: false,
+        };
+        // Le lancement précédent s'est mal terminé : on le signale une fois
+        let reports = tf_core::journal::new_reports(app.core.config_dir());
+        if !reports.is_empty() {
+            app.local_notice("L'application s'était fermée à cause d'un problème. Un rapport a été enregistré (Paramètres › Application).", true);
         }
+        app
     }
 
-    fn snapshot(&self, ctx: &egui::Context) -> View {
-        let mut m = self.core.model.lock().unwrap();
-        if std::mem::take(&mut m.attention) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
-        }
+    fn snapshot(&self) -> View {
+        let mut m = self.core.lock();
         let received = std::mem::take(&mut m.just_received);
         if m.settings.open_when_done {
             for p in &received {
@@ -186,6 +245,8 @@ impl App {
                 .filter(|n| n.2 < NOTICE_SECS)
                 .collect(),
             settings: m.settings.clone(),
+            fatal: m.fatal.clone(),
+            history: if self.history_open { m.history.clone() } else { Vec::new() },
         }
     }
 
@@ -200,7 +261,7 @@ impl App {
 
     /// Sélectionne un ami (utilisé par la démo).
     pub fn select(&mut self, name: &str) {
-        self.selected = self.core.model.lock().unwrap().friends.iter().find(|f| f.name == name).map(|f| f.id.clone());
+        self.selected = self.core.lock().friends.iter().find(|f| f.name == name).map(|f| f.id.clone());
     }
 
     /// Ouvre ou ferme le panneau d'amis (utilisé par la démo).
@@ -225,7 +286,7 @@ impl App {
     }
 
     fn local_notice(&self, text: &str, error: bool) {
-        let mut m = self.core.model.lock().unwrap();
+        let mut m = self.core.lock();
         m.notices.push(tf_core::Notice { text: text.into(), error, at: Instant::now() });
         if m.notices.len() > 8 {
             m.notices.remove(0);
@@ -234,9 +295,49 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Appelé même fenêtre réduite (contrairement à `ui`) : les demandes sont signalées tout de suite.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let (attention, alerts, notify_on, moving, busy) = {
+            let mut m = self.core.lock();
+            let moving = m.transfers.iter().any(|t| t.status == Status::Transferring);
+            let busy = m.transfers.iter().any(|t| matches!(t.status, Status::Transferring | Status::Accepted));
+            (std::mem::take(&mut m.attention), std::mem::take(&mut m.alerts), m.settings.notifications, moving, busy)
+        };
+        // Pas de mise en veille pendant qu'un transfert avance (elle le couperait)
+        if moving != self.awake {
+            notify::keep_awake(moving);
+            self.awake = moving;
+        }
+        // Fermer la fenêtre couperait les transferts : on demande d'abord
+        // (sauf redémarrage pour une mise à jour, ou fermeture déjà confirmée)
+        let updating = self.updates.as_ref().is_some_and(|u| matches!(u.get(), update::State::Installed));
+        if ctx.input(|i| i.viewport().close_requested()) && busy && !self.close_ok && !updating {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.confirm_close = true;
+            ctx.request_repaint();
+        }
+        if self.confirm_close && !busy {
+            self.confirm_close = false;
+        }
+        if attention {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+        // Notification Windows seulement si l'on ne regarde pas déjà l'application
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if notify_on && !focused {
+            if let Some(n) = &self.notifier {
+                for (title, body) in &alerts {
+                    n.show(title, body);
+                }
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let v = self.snapshot(&ctx);
+        let v = self.snapshot();
         // Pendant le réglage, le thème choisi s'affiche tout de suite (aperçu)
         let theme = self.draft.as_ref().filter(|_| self.settings_open).map_or(v.settings.theme, |d| d.theme);
         self.apply_theme(&ctx, theme);
@@ -249,8 +350,13 @@ impl eframe::App for App {
         }
 
         self.settings_window(&ctx, &v);
+        self.history_window(&ctx, &v);
         self.notices(&ctx, &v);
         self.update_banner(&ctx);
+        self.close_window(&ctx, &v);
+        if let Some(why) = &v.fatal {
+            self.fatal_window(&ctx, why);
+        }
 
         // Rafraîchissement régulier pendant les transferts (vitesse, temps restant) et pour faire disparaître les messages
         let active = v.transfers.iter().any(|t| t.status == Status::Transferring);
@@ -371,6 +477,10 @@ impl App {
                         if icon_button(ui, &p, false, 0, gear_icon).on_hover_text("Paramètres").clicked() {
                             self.settings_open = true;
                         }
+                        if icon_button(ui, &p, self.history_open, 0, clock_icon).on_hover_text("Historique").clicked() {
+                            self.history_open = !self.history_open;
+                            self.confirm_clear_history = false;
+                        }
                         let open = self.friends_open;
                         if friends_button(ui, &p, open, v.requests_in.len()).clicked() {
                             self.friends_open = !open;
@@ -464,7 +574,7 @@ impl App {
             Some(_) => "Déposez vos fichiers ici",
             None => "Déposez vos fichiers ici",
         };
-        let sub = if hovering { "" } else { "ou cliquez pour les choisir" };
+        let sub = if hovering { "" } else { "fichiers ou dossiers · ou cliquez pour choisir des fichiers" };
         if drop_zone(ui, &p, hovering, title, sub).clicked() {
             let mut dialog = rfd::FileDialog::new();
             if let Some(f) = &friend {
@@ -474,6 +584,19 @@ impl App {
                 self.send_or_ask(v, paths);
             }
         }
+        ui.add_space(4.0);
+        ui.vertical_centered(|ui| {
+            let r = ui.add(egui::Button::new(RichText::new("Envoyer un dossier…").small().color(p.muted)).frame(false));
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(f) = &friend {
+                    dialog = dialog.set_title(format!("Dossiers à envoyer à {}", f.name));
+                }
+                if let Some(paths) = dialog.pick_folders() {
+                    self.send_or_ask(v, paths);
+                }
+            }
+        });
     }
 
     fn transfers(&mut self, ui: &mut egui::Ui, v: &View) {
@@ -517,6 +640,10 @@ impl App {
             ui.painter().circle_filled(rect.center(), 16.0, Color32::from_white_alpha(8));
             ui.painter().circle_stroke(rect.center(), 15.5, Stroke::new(1.0, p.line_strong));
             let arrow = if t.dir == Dir::Out { "↑" } else { "↓" };
+            let size_text = match t.folder {
+                Some((f, _)) => format!("dossier · {f} fichier{} · {}", if f > 1 { "s" } else { "" }, fmt_size(t.size)),
+                None => fmt_size(t.size),
+            };
             let arrow_color = if t.status.is_final() && t.status != Status::Done { p.muted } else { p.accent };
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, arrow, title_font(15.0), arrow_color);
 
@@ -530,7 +657,7 @@ impl App {
                 let (state, color) = status_text(&p, t);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label(RichText::new(format!("{who} · {}", fmt_size(t.size))).small().color(p.muted));
+                    ui.label(RichText::new(format!("{who} · {size_text}")).small().color(p.muted));
                     if !state.is_empty() {
                         ui.label(RichText::new(" · ").small().color(p.muted));
                         ui.label(RichText::new(state).small().color(color));
@@ -549,6 +676,14 @@ impl App {
                 s if !s.is_final() => {
                     if theme::ghost_button(ui, &p, "Annuler", p.muted).clicked() {
                         self.core.send(Cmd::Cancel(t.id));
+                    }
+                    // Pause : libère la connexion, reprend plus tard là où on s'était arrêté
+                    if t.paused_me {
+                        if theme::ghost_button(ui, &p, "Reprendre", p.accent).clicked() {
+                            self.core.send(Cmd::Resume(t.id));
+                        }
+                    } else if t.can_pause && theme::ghost_button(ui, &p, "Pause", p.text).clicked() {
+                        self.core.send(Cmd::Pause(t.id));
                     }
                 }
                 Status::Done if t.dir == Dir::In => {
@@ -577,7 +712,7 @@ impl App {
         });
 
         // Barre de progression seulement pendant le transfert
-        if matches!(t.status, Status::Transferring | Status::Interrupted) {
+        if matches!(t.status, Status::Transferring | Status::Interrupted | Status::Paused) {
             ui.add_space(4.0);
             let frac = if t.size == 0 { 1.0 } else { done as f32 / t.size as f32 };
             theme::progress(ui, &p, frac, t.status == Status::Transferring);
@@ -681,6 +816,9 @@ impl App {
                     ui.horizontal(|ui| {
                         theme::avatar(ui, &p, &r.name, 32.0, None);
                         ui.label(RichText::new(&r.name).font(title_font(14.5))).on_hover_text(format!("Empreinte : {}", r.fingerprint));
+                        if r.similar.is_some() {
+                            ui.label(RichText::new("⚠").color(p.warn));
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::ghost_button(ui, &p, "✕", p.muted).on_hover_text("Refuser").clicked() {
                                 self.core.send(Cmd::RespondRequest { user: r.id.clone(), accept: false });
@@ -690,6 +828,10 @@ impl App {
                             }
                         });
                     });
+                    // Quelqu'un qui prend le nom d'un ami : à vérifier avant d'accepter
+                    if let Some(s) = &r.similar {
+                        ui.label(RichText::new(format!("Nom proche de : {s}. Vérifiez que c'est bien une nouvelle personne (demandez-lui de vive voix) avant d'accepter.")).small().color(p.warn));
+                    }
                     ui.add_space(4.0);
                 }
             }
@@ -777,6 +919,9 @@ impl App {
         theme::avatar(&mut child, &p, &f.name, 32.0, Some(f.online));
         child.add_space(4.0);
         child.label(RichText::new(&f.name).font(title_font(14.5)).color(if f.online { p.text } else { p.muted }));
+        if let Some(s) = &f.similar {
+            child.label(RichText::new("⚠").small().color(p.warn)).on_hover_text(format!("Nom proche de : {s}. Le début de l'empreinte les distingue ; vous pouvez le renommer (•••)."));
+        }
         let mut info = false;
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if hovered || self.details.as_deref() == Some(f.id.as_str()) {
@@ -823,6 +968,33 @@ impl App {
                     };
                 });
                 ui.add_space(6.0);
+                theme::section(ui, &p, "Nom affiché");
+                if self.rename.as_ref().is_none_or(|(id, _)| id != &f.id) {
+                    self.rename = Some((f.id.clone(), f.alias.clone().unwrap_or_else(|| f.own_name.clone())));
+                }
+                if let Some((_, text)) = &mut self.rename {
+                    let mut go = false;
+                    ui.horizontal(|ui| {
+                        let r = ui.add(theme::field(text, &f.own_name, &p).desired_width(220.0));
+                        go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let changed = text.trim() != f.alias.as_deref().unwrap_or(&f.own_name);
+                        if theme::ghost_button(ui, &p, "Renommer", p.text).clicked() && changed {
+                            go = true;
+                        }
+                    });
+                    if go {
+                        self.core.send(Cmd::RenameFriend { who: f.id.clone(), alias: text.trim().to_string() });
+                    }
+                }
+                let note = match &f.alias {
+                    Some(_) => format!("Son nom : {}. Le nom que vous choisissez ne se voit que chez vous.", f.own_name),
+                    None => "Donnez-lui un nom à vous si deux amis se ressemblent : il ne se voit que chez vous.".to_string(),
+                };
+                ui.label(RichText::new(note).small().color(p.muted));
+                if let Some(s) = &f.similar {
+                    ui.label(RichText::new(format!("⚠ Nom proche de : {s}")).small().color(p.warn));
+                }
+                ui.add_space(6.0);
                 theme::section(ui, &p, "Numéro de sécurité");
                 ui.label(RichText::new(&f.safety).font(title_font(20.0)).extra_letter_spacing(1.0));
                 ui.label(RichText::new("Identique chez vous deux : comparez-le de vive voix, par téléphone ou en visio.").small().color(p.muted));
@@ -849,6 +1021,7 @@ impl App {
         if !open {
             self.details = None;
             self.confirm_remove = None;
+            self.rename = None;
         }
     }
 
@@ -858,12 +1031,105 @@ impl App {
             self.core.send(Cmd::Accept { id: t.id, dest: None });
             return;
         }
-        let mut dialog = rfd::FileDialog::new().set_title(format!("Enregistrer « {} »", t.name)).set_file_name(&t.name);
+        let mut dialog = rfd::FileDialog::new();
         if s.download_dir.is_dir() {
             dialog = dialog.set_directory(&s.download_dir);
         }
-        if let Some(dest) = dialog.save_file() {
+        // Dossier reçu : on choisit où le placer (il garde son nom et sa structure)
+        let dest = if t.folder.is_some() {
+            dialog.set_title(format!("Où placer le dossier « {} » ?", t.name)).pick_folder()
+        } else {
+            dialog.set_title(format!("Enregistrer « {} »", t.name)).set_file_name(&t.name).save_file()
+        };
+        if let Some(dest) = dest {
             self.core.send(Cmd::Accept { id: t.id, dest: Some(dest) });
+        }
+    }
+
+    /// Historique des transferts terminés (gardé d'une session à l'autre).
+    fn history_window(&mut self, ctx: &egui::Context, v: &View) {
+        if !self.history_open || v.me.is_none() {
+            return;
+        }
+        let p = self.p;
+        let mut open = true;
+        egui::Window::new(RichText::new("Historique").font(title_font(18.0)))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size([620.0, 480.0])
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(theme::field(&mut self.history_filter, "Rechercher un nom ou un ami", &p).desired_width(300.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !v.history.is_empty() {
+                            let (text, color) = if self.confirm_clear_history { ("Confirmer l'effacement", p.danger) } else { ("Effacer l'historique", p.muted) };
+                            if theme::ghost_button(ui, &p, text, color).clicked() {
+                                if self.confirm_clear_history {
+                                    self.core.send(Cmd::ClearHistory);
+                                }
+                                self.confirm_clear_history = !self.confirm_clear_history;
+                            }
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                let q = self.history_filter.trim().to_lowercase();
+                let list: Vec<&tf_core::HistoryEntry> =
+                    v.history.iter().filter(|h| q.is_empty() || h.name.to_lowercase().contains(&q) || h.peer.to_lowercase().contains(&q)).collect();
+                if list.is_empty() {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| {
+                        let t = if v.history.is_empty() { "Aucun transfert pour l'instant." } else { "Aucun résultat." };
+                        ui.label(RichText::new(t).color(p.muted));
+                    });
+                    return;
+                }
+                let now = unix_now();
+                let offset = local_offset_secs();
+                // Seules les lignes visibles sont dessinées (l'historique peut être long)
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 50.0, list.len(), |ui, range| {
+                    for h in &list[range] {
+                        ui.allocate_ui_with_layout(vec2(ui.available_width(), 50.0), Layout::left_to_right(Align::Center), |ui| {
+                            let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 14.0, Color32::from_white_alpha(8));
+                            let arrow_color = if h.ok { p.accent } else { p.muted };
+                            ui.painter().text(rect.center(), Align2::CENTER_CENTER, if h.incoming { "↓" } else { "↑" }, title_font(13.0), arrow_color);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(RichText::new(&h.name).font(title_font(14.0)));
+                                let who = if h.incoming { format!("de {}", h.peer) } else { format!("à {}", h.peer) };
+                                let size = match h.folder {
+                                    Some((f, _)) => format!("dossier, {f} fichier{} · {}", if f > 1 { "s" } else { "" }, fmt_size(h.size)),
+                                    None => fmt_size(h.size),
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.label(RichText::new(format!("{who} · {size} · {} · ", fmt_when(h.at, now, offset))).small().color(p.muted));
+                                    let color = if h.ok { p.accent } else if h.text.starts_with("Échec") { p.danger } else { p.warn };
+                                    let state = if h.ok { "terminé".to_string() } else { h.text.to_lowercase() };
+                                    ui.label(RichText::new(state).small().color(color)).on_hover_text(&h.text);
+                                });
+                            });
+                            if let Some(path) = &h.path {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if path.exists() {
+                                        if theme::ghost_button(ui, &p, "Dans le dossier", p.text).clicked() {
+                                            reveal(path);
+                                        }
+                                    } else {
+                                        ui.label(RichText::new("déplacé ou supprimé").small().color(p.muted));
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+            });
+        if !open {
+            self.history_open = false;
+            self.confirm_clear_history = false;
         }
     }
 
@@ -904,6 +1170,14 @@ impl App {
 
                     ui.label("");
                     ui.checkbox(&mut draft.open_when_done, "Afficher le dossier quand un fichier est reçu");
+                    ui.end_row();
+
+                    ui.label(RichText::new("Windows").color(p.muted));
+                    ui.checkbox(&mut draft.notifications, "Notification quand quelqu'un veut m'envoyer quelque chose");
+                    ui.end_row();
+
+                    ui.label("");
+                    ui.checkbox(&mut draft.start_with_windows, "Lancer l'application au démarrage de Windows");
                     ui.end_row();
 
                     ui.label(RichText::new("Liens d'ami").color(p.muted));
@@ -972,9 +1246,23 @@ impl App {
                         });
                     }
                 });
+                // Rapports de plantage et journal d'erreurs (restent sur ce PC)
+                let reports = tf_core::journal::dir(self.core.config_dir());
+                if reports.exists() {
+                    let r = ui.add(egui::Button::new(RichText::new("Ouvrir le dossier des rapports d'erreur").small().color(p.muted)).frame(false));
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        open_path(&reports);
+                    }
+                }
             });
         if save {
-            if let Some(d) = self.draft.clone() {
+            if let Some(mut d) = self.draft.clone() {
+                if d.start_with_windows != v.settings.start_with_windows {
+                    if let Err(e) = notify::set_autostart(d.start_with_windows) {
+                        self.local_notice(&e.to_string(), true);
+                        d.start_with_windows = v.settings.start_with_windows;
+                    }
+                }
                 self.core.send(Cmd::SaveSettings(d));
             }
             self.draft = None;
@@ -1038,6 +1326,85 @@ impl App {
 }
 
 impl App {
+    /// Le cœur réseau s'est arrêté sur une erreur grave : on le dit clairement et on propose de redémarrer.
+    /// Fermeture demandée pendant un transfert : fermer quand même, réduire ou rester.
+    fn close_window(&mut self, ctx: &egui::Context, v: &View) {
+        if !self.confirm_close {
+            return;
+        }
+        let p = self.p;
+        let n = v.transfers.iter().filter(|t| matches!(t.status, Status::Transferring | Status::Accepted)).count();
+        egui::Area::new(egui::Id::unique("voile-fermeture")).fixed_pos(pos2(0.0, 0.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+            let screen = ctx.content_rect();
+            ui.allocate_rect(screen, Sense::click());
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(170));
+        });
+        egui::Window::new(RichText::new(if n > 1 { "Des transferts sont en cours" } else { "Un transfert est en cours" }).font(title_font(18.0)))
+            .id(egui::Id::unique("fenetre-fermeture"))
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .default_width(420.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let text = if n > 1 {
+                    format!("Fermer l'application coupe les {n} transferts en cours : ils reprendront là où ils en étaient, mais seulement quand elle sera rouverte des deux côtés.")
+                } else {
+                    "Fermer l'application coupe le transfert : il reprendra là où il en était, mais seulement quand elle sera rouverte des deux côtés.".to_string()
+                };
+                ui.label(RichText::new(text).color(p.text));
+                ui.add_space(4.0);
+                ui.label(RichText::new("Réduire la fenêtre laisse continuer les transferts.").small().color(p.muted));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, &p, "Réduire", true, None).clicked() {
+                        self.confirm_close = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    if theme::ghost_button(ui, &p, "Rester", p.text).clicked() {
+                        self.confirm_close = false;
+                    }
+                    if theme::ghost_button(ui, &p, "Fermer quand même", p.danger).clicked() {
+                        self.confirm_close = false;
+                        self.close_ok = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+    }
+
+    fn fatal_window(&mut self, ctx: &egui::Context, why: &str) {
+        let p = self.p;
+        egui::Area::new(egui::Id::unique("voile-erreur")).fixed_pos(pos2(0.0, 0.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+            let screen = ctx.content_rect();
+            ui.allocate_rect(screen, Sense::click());
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(190));
+        });
+        egui::Window::new(RichText::new("Un problème est survenu").font(title_font(18.0)))
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .default_width(420.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new("La partie réseau de l'application s'est arrêtée. Redémarrez-la : vos amis et vos transferts en cours sont conservés et reprendront.").color(p.text));
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("Détail : {why}")).small().color(p.muted));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, &p, "Redémarrer", true, None).clicked() {
+                        // L'état est déjà enregistré ; la nouvelle copie attend que celle-ci se ferme
+                        update::relaunch();
+                        self.close_ok = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if theme::ghost_button(ui, &p, "Voir le rapport", p.text).clicked() {
+                        open_path(&tf_core::journal::dir(self.core.config_dir()));
+                    }
+                });
+            });
+    }
+
     /// Bandeau en haut de la fenêtre quand une nouvelle version est disponible.
     fn update_banner(&mut self, ctx: &egui::Context) {
         let p = self.p;
@@ -1046,7 +1413,7 @@ impl App {
         let (title, sub, release) = match &state {
             update::State::Available(r) => {
                 // Prévenir : le redémarrage coupe les transferts (ils reprennent tout seuls ensuite)
-                let busy = self.core.model.lock().unwrap().transfers.iter().any(|t| matches!(t.status, Status::Transferring | Status::Accepted));
+                let busy = self.core.lock().transfers.iter().any(|t| matches!(t.status, Status::Transferring | Status::Accepted));
                 let sub = if busy {
                     "Les transferts en cours reprendront tout seuls après le redémarrage".to_string()
                 } else {
@@ -1300,6 +1667,74 @@ fn gear_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
     }
 }
 
+/// Icône « horloge » (historique).
+fn clock_icon(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.6, color);
+    painter.circle_stroke(c, 7.4, s);
+    painter.line_segment([c, c + vec2(0.0, -4.4)], s);
+    painter.line_segment([c, c + vec2(3.2, 1.8)], s);
+}
+
+/// Décalage de l'heure locale par rapport à l'heure universelle (secondes).
+fn local_offset_secs() -> i64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        // SAFETY : structure de sortie valide pendant l'appel.
+        unsafe {
+            let mut tz: TIME_ZONE_INFORMATION = std::mem::zeroed();
+            let r = GetTimeZoneInformation(&mut tz);
+            // 1 : heure d'hiver, 2 : heure d'été (en vigueur maintenant)
+            let bias = tz.Bias + match r {
+                1 => tz.StandardBias,
+                2 => tz.DaylightBias,
+                _ => 0,
+            };
+            -(bias as i64) * 60
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Date du calendrier (année, mois, jour) d'un nombre de jours depuis 1970.
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// « aujourd'hui 14:05 », « hier 09:12 », « 3 déc. 18:00 », « 3 déc. 2025 18:00 ».
+fn fmt_when(at: u64, now: u64, offset: i64) -> String {
+    const MONTHS: [&str; 12] = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+    let local = at as i64 + offset;
+    let (day, secs) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+    let today = (now as i64 + offset).div_euclid(86_400);
+    let hm = format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60);
+    match today - day {
+        0 => format!("aujourd'hui {hm}"),
+        1 => format!("hier {hm}"),
+        _ => {
+            let (y, m, d) = civil(day);
+            let (ty, _, _) = civil(today);
+            let month = MONTHS[(m - 1) as usize];
+            if y == ty {
+                format!("{d} {month} {hm}")
+            } else {
+                format!("{d} {month} {y} {hm}")
+            }
+        }
+    }
+}
+
 /// État d'un transfert en quelques mots.
 fn status_text(p: &Palette, t: &TransferView) -> (String, Color32) {
     let s = |x: &str| x.to_string();
@@ -1309,7 +1744,9 @@ fn status_text(p: &Palette, t: &TransferView) -> (String, Color32) {
         Status::Accepted => (s("connexion…"), p.muted),
         Status::Transferring => (String::new(), p.muted),
         Status::Interrupted => (s("coupé, reprise automatique"), p.warn),
-        Status::Done => (s("terminé"), p.accent),
+        Status::Paused if t.paused_me => (s("en pause"), p.warn),
+        Status::Paused => (format!("mis en pause par {}", t.peer), p.warn),
+        Status::Done => (s(if t.dir == Dir::In { "terminé, vérifié" } else { "reçu et vérifié" }), p.accent),
         Status::Declined => (s("refusé"), p.warn),
         Status::Cancelled => (s("annulé"), p.muted),
         Status::Failed => (if t.text.is_empty() { s("échec") } else { format!("échec : {}", t.text) }, p.danger),
@@ -1383,4 +1820,22 @@ fn open_path(p: &Path) {
     #[cfg(all(unix, not(target_os = "macos")))]
     let r = std::process::Command::new("xdg-open").arg(p).spawn();
     let _ = r;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(-1), (1969, 12, 31));
+        assert_eq!(civil(11_017), (2000, 3, 1));
+        assert_eq!(civil(19_723), (2024, 1, 1));
+        let now = 19_723 * 86_400 + 15 * 3600;
+        assert_eq!(fmt_when(now - 60, now, 0), "aujourd'hui 14:59");
+        assert_eq!(fmt_when(now - 86_400, now, 3600), "hier 16:00");
+        assert_eq!(fmt_when(now - 2 * 86_400, now, 0), "30 déc. 2023 15:00");
+        assert_eq!(fmt_when(now + 40 * 86_400, now + 45 * 86_400, 0), "10 févr. 15:00");
+    }
 }
