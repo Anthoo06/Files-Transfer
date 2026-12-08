@@ -44,9 +44,12 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
+        // Sans dossier Téléchargements connu : le dossier personnel, jamais un chemin relatif
+        // (lancée au démarrage de Windows, l'application tourne depuis C:\Windows\System32)
         let dl = directories::UserDirs::new()
-            .and_then(|d| d.download_dir().map(|p| p.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."))
+            .and_then(|d| d.download_dir().map(|p| p.to_path_buf()).or_else(|| Some(d.home_dir().to_path_buf())))
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+            .unwrap_or_else(|| std::env::temp_dir())
             .join("Transfert Fichier");
         Settings {
             ask_each_time: false,
@@ -64,7 +67,8 @@ impl Default for Settings {
 pub fn default_config_dir() -> PathBuf {
     directories::ProjectDirs::from("", "", "TransfertFichier")
         .map(|d| d.config_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("config-transfert"))
+        .or_else(|| std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("TransfertFichier")))
+        .unwrap_or_else(|| std::env::temp_dir().join("TransfertFichier"))
 }
 
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {

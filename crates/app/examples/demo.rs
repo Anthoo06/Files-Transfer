@@ -165,7 +165,8 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     std::fs::write(&small, vec![7u8; 18 * 1024 * 1024]).unwrap();
     let big = files.join("Montage vacances 4K.mp4");
     std::fs::File::create(&big).unwrap().set_len(6 * 1024 * 1024 * 1024).unwrap();
-    let doc = files.join("Devis cuisine.pdf");
+    // Nom très long : il est coupé à l'écran, les boutons restent visibles
+    let doc = files.join("Devis cuisine - version finale corrigée après la visite, avec les options plan de travail et électroménager.pdf");
     std::fs::write(&doc, vec![1u8; 2_400_000]).unwrap();
 
     let accept_next = |n: usize| {

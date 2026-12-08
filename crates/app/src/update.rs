@@ -221,6 +221,9 @@ fn old_path(exe: &Path) -> PathBuf {
 /// Supprime l'ancienne version laissée par une mise à jour (elle peut encore tourner quelques instants).
 fn cleanup_old() {
     let Ok(exe) = std::env::current_exe() else { return };
+    // Téléchargement interrompu (application fermée pendant la mise à jour) : ce
+    // fichier partiel de plusieurs dizaines de Mo resterait sinon pour toujours
+    let _ = std::fs::remove_file(exe.with_extension("nouvelle.exe"));
     let old = old_path(&exe);
     if !old.exists() {
         return;
@@ -278,7 +281,17 @@ fn download_and_replace(r: &Release, done: &AtomicU64) -> Result<()> {
         let old = old_path(&exe);
         let _ = std::fs::remove_file(&old);
         std::fs::rename(&exe, &old).map_err(|e| anyhow!("impossible de remplacer l'application : {e}"))?;
-        if let Err(e) = std::fs::rename(&new, &exe) {
+        // L'antivirus analyse le nouveau programme juste après son écriture et peut le
+        // tenir quelques secondes : on réessaie au lieu d'échouer
+        let mut moved = std::fs::rename(&new, &exe);
+        for _ in 0..40 {
+            if moved.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            moved = std::fs::rename(&new, &exe);
+        }
+        if let Err(e) = moved {
             let _ = std::fs::rename(&old, &exe); // retour en arrière
             bail!("impossible d'installer la nouvelle version : {e}");
         }

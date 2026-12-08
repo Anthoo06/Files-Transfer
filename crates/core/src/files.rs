@@ -299,19 +299,33 @@ pub fn scan(path: &Path) -> Result<(Manifest, u64)> {
     let mut skipped = 0u64;
     let mut stack = vec![(path.to_path_buf(), ROOT)];
     while let Some((dir, parent)) = stack.pop() {
-        let mut kids = std::fs::read_dir(&dir).and_then(|r| r.collect::<std::io::Result<Vec<_>>>()).map_err(|e| anyhow!("{} : {e}", dir.display()))?;
+        // Un sous-dossier inaccessible (droits, dossier système) n'empêche pas d'envoyer
+        // le reste : il est compté comme ignoré (seul le dossier choisi doit être lisible)
+        let mut kids = match std::fs::read_dir(&dir).and_then(|r| r.collect::<std::io::Result<Vec<_>>>()) {
+            Ok(k) => k,
+            Err(e) if parent == ROOT => bail!("{} : {e}", dir.display()),
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
         kids.sort_by_key(|k| k.file_name());
         let mut subdirs = Vec::new();
         for k in kids {
             let kp = k.path();
-            let ft = k.file_type().map_err(|e| anyhow!("{} : {e}", kp.display()))?;
+            let Ok(ft) = k.file_type() else {
+                skipped += 1;
+                continue;
+            };
             if ft.is_symlink() || !(ft.is_dir() || ft.is_file()) {
                 skipped += 1;
                 continue;
             }
-            let name = k.file_name().into_string().map_err(|_| anyhow!("nom de fichier illisible : {}", kp.display()))?;
             // Lu sur le fichier lui-même (les infos du dossier peuvent être en retard)
-            let md = std::fs::symlink_metadata(&kp).map_err(|e| anyhow!("{} : {e}", kp.display()))?;
+            let (Ok(name), Ok(md)) = (k.file_name().into_string(), std::fs::symlink_metadata(&kp)) else {
+                skipped += 1;
+                continue;
+            };
             if ft.is_dir() {
                 entries.push(Entry { parent, name, dir: true, size: 0, mtime_ns: mtime_ns(&md), attrs: attrs(&md) });
                 subdirs.push((kp, (entries.len() - 1) as u32));
@@ -870,7 +884,8 @@ fn set_attrs(p: &Path, a: u32) {
 pub fn is_disk_full(e: &anyhow::Error) -> bool {
     e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|io| {
         // ERROR_HANDLE_DISK_FULL (39), ERROR_DISK_FULL (112), ENOSPC (28 hors Windows)
-        io.kind() == std::io::ErrorKind::StorageFull || matches!(io.raw_os_error(), Some(39 | 112)) || (cfg!(not(windows)) && io.raw_os_error() == Some(28))
+        // (ERROR_DISK_QUOTA_EXCEEDED, 1295 : quota de l'utilisateur atteint, même remède)
+        io.kind() == std::io::ErrorKind::StorageFull || matches!(io.raw_os_error(), Some(39 | 112 | 1295)) || (cfg!(not(windows)) && io.raw_os_error() == Some(28))
     })
 }
 

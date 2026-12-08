@@ -223,7 +223,8 @@ impl App {
         // Le lancement précédent s'est mal terminé : on le signale une fois
         let reports = tf_core::journal::new_reports(app.core.config_dir());
         if !reports.is_empty() {
-            app.local_notice("L'application s'était fermée à cause d'un problème. Un rapport a été enregistré (Paramètres › Application).", true);
+            // (Pas forcément une fermeture : une erreur rattrapée écrit aussi un rapport)
+            app.local_notice("Un problème est survenu lors de la dernière utilisation. Un rapport a été enregistré (Paramètres › Application).", true);
         }
         app
     }
@@ -437,7 +438,11 @@ impl App {
             ui.add_space(6.0);
 
             let mismatch = register && !self.pass2.is_empty() && self.pass != self.pass2;
-            let ok = !v.busy && !self.user.trim().is_empty() && !self.pass.is_empty() && (!register || self.pass == self.pass2);
+            // Vérifié ici : un nom refusé par le cœur effaçait les deux mots de passe saisis
+            let n = tf_core::net::clean_name(&self.user).chars().count();
+            let bad_name = register && !self.user.trim().is_empty() && !(2..=32).contains(&n);
+            let short = register && !self.pass.is_empty() && self.pass.chars().count() < 8;
+            let ok = !v.busy && !self.user.trim().is_empty() && !self.pass.is_empty() && (!register || (self.pass == self.pass2 && !bad_name && !short));
             let text = if v.busy {
                 "Vérification…"
             } else if register {
@@ -450,6 +455,12 @@ impl App {
                 self.core.send(if register { Cmd::Register { user, pass, remember } } else { Cmd::Login { user, pass, remember } });
                 self.pass.clear();
                 self.pass2.clear();
+            }
+            if bad_name {
+                ui.colored_label(p.danger, "Nom : 2 à 32 caractères");
+            }
+            if short {
+                ui.colored_label(p.danger, "Mot de passe trop court : 8 caractères minimum");
             }
             if mismatch {
                 ui.colored_label(p.danger, "Les mots de passe ne correspondent pas");
@@ -672,7 +683,10 @@ impl App {
 
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(&t.name).font(title_font(14.5)));
+                // Place gardée pour les boutons : un nom très long ne doit pas les pousser
+                // hors de la carte (« Accepter » devenait invisible)
+                ui.set_max_width((ui.available_width() - 230.0).max(140.0));
+                ui.add(egui::Label::new(RichText::new(&t.name).font(title_font(14.5))).truncate()).on_hover_text(&t.name);
                 let who = match t.dir {
                     Dir::Out => format!("à {}", t.peer),
                     Dir::In => format!("de {}", t.peer),
@@ -680,10 +694,10 @@ impl App {
                 let (state, color) = status_text(&p, t);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label(RichText::new(format!("{who} · {size_text}")).small().color(p.muted));
+                    ui.add(egui::Label::new(RichText::new(format!("{who} · {size_text}")).small().color(p.muted)).truncate());
                     if !state.is_empty() {
                         ui.label(RichText::new(" · ").small().color(p.muted));
-                        ui.label(RichText::new(state).small().color(color));
+                        ui.add(egui::Label::new(RichText::new(&state).small().color(color)).truncate()).on_hover_text(&state);
                     }
                 });
             });
@@ -740,7 +754,8 @@ impl App {
             let frac = if t.size == 0 { 1.0 } else { done as f32 / t.size as f32 };
             theme::progress(ui, &p, frac, t.status == Status::Transferring);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{:.0} %", frac * 100.0)).small().color(p.text));
+                // Arrondi vers le bas : « 100 % » seulement quand tout est là (pas à 99,6 %)
+                ui.label(RichText::new(format!("{} %", (frac * 100.0).floor() as u32)).small().color(p.text));
                 if let (Status::Transferring, Some(start)) = (t.status, t.started) {
                     let secs = start.elapsed().as_secs_f64();
                     let moved = done.saturating_sub(t.start_bytes) as f64;
@@ -1101,7 +1116,13 @@ impl App {
                     ui.add(theme::field(&mut self.history_filter, "Rechercher un nom ou un ami", &p).desired_width(300.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !v.history.is_empty() {
-                            let (text, color) = if self.confirm_clear_history { ("Confirmer l'effacement", p.danger) } else { ("Effacer l'historique", p.muted) };
+                            // « tout » : même pendant une recherche, c'est tout l'historique qui part
+                            let (text, color) = if self.confirm_clear_history {
+                                (format!("Confirmer : effacer les {}", v.history.len()), p.danger)
+                            } else {
+                                ("Tout effacer".to_string(), p.muted)
+                            };
+                            let text = text.as_str();
                             if theme::ghost_button(ui, &p, text, color).clicked() {
                                 if self.confirm_clear_history {
                                     self.core.send(Cmd::ClearHistory);
@@ -1135,7 +1156,9 @@ impl App {
                             ui.painter().text(rect.center(), Align2::CENTER_CENTER, if h.incoming { "↓" } else { "↑" }, title_font(13.0), arrow_color);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.label(RichText::new(&h.name).font(title_font(14.0)));
+                                // (De la place reste pour « Dans le dossier »)
+                                ui.set_max_width((ui.available_width() - 150.0).max(140.0));
+                                ui.add(egui::Label::new(RichText::new(&h.name).font(title_font(14.0))).truncate()).on_hover_text(&h.name);
                                 let who = if h.incoming { format!("de {}", h.peer) } else { format!("à {}", h.peer) };
                                 let size = match h.folder {
                                     Some((f, _)) => format!("dossier, {f} fichier{} · {}", if f > 1 { "s" } else { "" }, fmt_size(h.size)),
@@ -1147,7 +1170,7 @@ impl App {
                                     let color = if h.ok { p.accent } else if h.text.starts_with("Échec") { p.danger } else { p.warn };
                                     // (seulement la première lettre : les noms et chemins gardent leur casse)
                                     let state = if h.ok { "terminé".to_string() } else { lower_first(&h.text) };
-                                    ui.label(RichText::new(state).small().color(color)).on_hover_text(&h.text);
+                                    ui.add(egui::Label::new(RichText::new(state).small().color(color)).truncate()).on_hover_text(&h.text);
                                 });
                             });
                             if let Some(path) = &h.path {
@@ -1366,9 +1389,11 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(14, 10))
                         .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(180) })
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            // Texte long (nom de fichier) : sur plusieurs lignes, pas sur toute la largeur de la fenêtre
+                            ui.set_max_width(372.0);
+                            ui.horizontal_top(|ui| {
                                 ui.label(RichText::new(if *error { "⚠" } else { "✔" }).font(title_font(15.0)).color(c));
-                                ui.label(RichText::new(text).color(p.text));
+                                ui.add(egui::Label::new(RichText::new(text).color(p.text)).wrap());
                             });
                         });
                 });
@@ -1871,7 +1896,8 @@ fn unix_now() -> u64 {
 /// Un programme ou un script reçu ne s'ouvre qu'après confirmation.
 fn confirm_open(path: &Path, from: &str) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    if !tf_core::files::is_risky(&name) {
+    // Un dossier reçu nommé « setup.exe » s'ouvre dans l'Explorateur : rien à craindre
+    if path.is_dir() || !tf_core::files::is_risky(&name) {
         return true;
     }
     let answer = rfd::MessageDialog::new()

@@ -472,6 +472,9 @@ struct Actor {
     preparing: HashSet<TransferId>,
     /// Dernière relance des réceptions arrêtées alors que l'ami est en ligne
     nudged: Instant,
+    /// Envois annulés pendant que l'ami était hors ligne : il l'apprend à son retour
+    /// (sinon la proposition resterait affichée chez lui comme si de rien n'était)
+    undelivered: HashMap<EndpointId, Vec<TransferId>>,
 }
 
 /// Lance une tâche et appelle `done` avec son résultat, même si elle plante
@@ -546,6 +549,7 @@ impl Actor {
             warned: HashSet::new(),
             preparing: HashSet::new(),
             nudged: Instant::now(),
+            undelivered: HashMap::new(),
         }
     }
 
@@ -1200,6 +1204,7 @@ impl Actor {
         self.dialing.clear();
         self.retry.clear();
         self.warned.clear();
+        self.undelivered.clear();
         self.friend_labels.clear();
         self.request_labels.clear();
         self.model(|m| {
@@ -1226,7 +1231,9 @@ impl Actor {
                 }
             }
             Cmd::Register { user, pass, remember } => {
-                let user = user.trim().to_string();
+                // Espaces ordinaires en trop (« Jean  Pierre ») corrigés plutôt que refusés sans
+                // explication ; un caractère invisible, lui, reste refusé (nom piégé)
+                let user = user.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
                 if self.account.is_some() {
                     self.model(|m| m.auth_error = Some("Un compte existe déjà sur ce PC : connectez-vous.".into()));
                 } else if !valid_name(&user) {
@@ -1375,7 +1382,7 @@ impl Actor {
         self.warned.remove(&id);
         self.save_state();
         self.refresh_people();
-        self.notice(format!("Demande envoyée à {name} : il doit l'accepter"), false);
+        self.notice(format!("Demande envoyée à {name} : en attente de son accord"), false);
         self.tick();
         Ok(())
     }
@@ -1520,7 +1527,7 @@ impl Actor {
         };
         if skipped > 0 {
             let n = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            self.notice(format!("« {n} » : {skipped} raccourci(s) ignoré(s) (liens vers d'autres emplacements)"), false);
+            self.notice(format!("« {n} » : {skipped} élément(s) ignoré(s) (raccourcis vers d'autres emplacements, ou dossiers et fichiers inaccessibles)"), false);
         }
         if let Err(e) = store::write_atomic(&self.sidecar(id, true), &src.bytes) {
             self.set_status(id, Status::Failed, format!("Échec : {e}"));
@@ -1594,8 +1601,8 @@ impl Actor {
             t.stop.cancel.store(true, Ordering::SeqCst);
             t.status = Status::Cancelled;
             let to = t.to;
-            if tell {
-                self.send_to(&to, Msg::Cancel { id });
+            if tell && !self.send_to(&to, Msg::Cancel { id }) {
+                self.undelivered.entry(to).or_default().push(id);
             }
             let _ = std::fs::remove_file(self.sidecar(id, true));
             self.set_status(id, Status::Cancelled, "Annulé");
@@ -1849,7 +1856,7 @@ impl Actor {
                 if let Some(r) = self.state.requests_out.iter().find(|r| r.id == h && !r.delivered) {
                     if self.warned.insert(peer) {
                         let n = r.name.clone();
-                        self.notice(format!("{n} n'est pas joignable pour l'instant : la demande partira dès qu'il sera en ligne"), false);
+                        self.notice(format!("{n} n'est pas joignable pour l'instant : la demande partira dès que son appareil sera en ligne"), false);
                     }
                 }
                 return;
@@ -1994,6 +2001,9 @@ impl Actor {
         for id in paused {
             self.send_to(&peer, Msg::Pause { id, paused: true });
         }
+        for id in self.undelivered.remove(&peer).unwrap_or_default() {
+            self.send_to(&peer, Msg::Cancel { id });
+        }
         // Propose (à nouveau) les envois en attente
         let offers: Vec<(TransferId, Msg, bool)> = self
             .outs
@@ -2131,7 +2141,8 @@ impl Actor {
                 }
                 // Un ami ne peut pas noyer l'écran sous les propositions
                 if self.ins.values().filter(|t| t.from == peer && t.status == Status::Incoming).count() >= MAX_INCOMING_PER_PEER {
-                    self.send_to(&peer, Msg::Decline { id });
+                    // (Pas un refus : l'expéditeur afficherait « X a refusé » alors que personne n'a rien vu)
+                    self.send_to(&peer, Msg::Failed { id, reason: format!("trop d'envois attendent déjà une réponse ({MAX_INCOMING_PER_PEER} au plus)") });
                     return;
                 }
                 let name = files::sanitize_name(&name);
@@ -2263,7 +2274,8 @@ impl Actor {
                     if t.to == peer && !t.status.is_final() {
                         t.status = Status::Declined;
                         let _ = std::fs::remove_file(self.sidecar(id, true));
-                        self.set_status(id, Status::Declined, format!("{label} a refusé"));
+                        // (Le nom en tête serait mis en minuscule dans l'historique : « lucas a refusé »)
+                        self.set_status(id, Status::Declined, format!("Refusé par {label}"));
                         self.sync_pause_view(id);
                         self.save_state();
                     }
@@ -2529,14 +2541,16 @@ pub fn fmt_size(n: u64) -> String {
     let units = ["o", "Ko", "Mo", "Go", "To"];
     let mut v = n as f64;
     let mut i = 0;
-    while v >= 1024.0 && i < units.len() - 1 {
+    // (Arrondi compris : 1 048 575 octets font « 1,0 Mo », pas « 1024 Ko »)
+    while (v >= 1024.0 || (i > 0 && v >= 1023.5)) && i < units.len() - 1 {
         v /= 1024.0;
         i += 1;
     }
     if i == 0 {
         format!("{n} o")
-    } else if v < 10.0 {
-        format!("{v:.1} {}", units[i])
+    } else if v < 9.95 {
+        // Virgule décimale à la française
+        format!("{v:.1} {}", units[i]).replace('.', ",")
     } else {
         format!("{v:.0} {}", units[i])
     }
@@ -2551,7 +2565,28 @@ pub fn fmt_duration(secs: f64) -> String {
         format!("{s} s")
     } else if s < 3600 {
         format!("{} min {} s", s / 60, s % 60)
-    } else {
+    } else if s < 48 * 3600 {
         format!("{} h {} min", s / 3600, (s % 3600) / 60)
+    } else {
+        // « 71 h 59 min » se lit mal : en jours
+        format!("{} j {} h", s / 86_400, (s % 86_400) / 3600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tailles_et_durees() {
+        assert_eq!(fmt_size(512), "512 o");
+        assert_eq!(fmt_size(1536), "1,5 Ko");
+        assert_eq!(fmt_size(1_048_575), "1,0 Mo");
+        assert_eq!(fmt_size(10_000), "9,8 Ko");
+        assert_eq!(fmt_size(10_200), "10 Ko");
+        assert_eq!(fmt_size(5 * 1024 * 1024 * 1024), "5,0 Go");
+        assert_eq!(fmt_duration(65.0), "1 min 5 s");
+        assert_eq!(fmt_duration(3.0 * 3600.0), "3 h 0 min");
+        assert_eq!(fmt_duration(72.0 * 3600.0 - 60.0), "2 j 23 h");
     }
 }
