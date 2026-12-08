@@ -2,15 +2,26 @@
 # GitHub compile l'application, lance les tests, puis crée la « release » avec
 # transfert-fichier.exe. Les applications déjà installées la proposent alors
 # automatiquement à leurs utilisateurs.
+#
+# Chaque envoi sur « main » compile et teste aussi (sans publier) : le cache de
+# compilation est alors gardé sur « main », où les étiquettes peuvent le relire.
+# (Un cache créé par une étiquette n'est pas visible des suivantes : sans cela,
+# chaque version recompilait toutes les dépendances, environ 10 minutes.)
 
 name: Publier une version
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
 
 permissions:
   contents: write
+
+# Deux envois rapprochés sur main : seul le dernier compte
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
   windows:
@@ -21,8 +32,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Enregistré seulement depuis main (les étiquettes le relisent)
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Vérifier que l'étiquette correspond à la version du code
+        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
@@ -40,6 +55,7 @@ jobs:
         run: cargo build --release -p tf-app
 
       - name: Publier la version
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: target/release/transfert-fichier.exe

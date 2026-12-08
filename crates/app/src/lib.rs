@@ -309,6 +309,28 @@ impl App {
         self.editor = None;
     }
 
+    /// Démo : ouvre un panneau (« general », « apparence », « compte », « historique »,
+    /// « ami:<nom> ») ou ferme tout (« rien »).
+    #[doc(hidden)]
+    pub fn demo_panel(&mut self, panel: &str) {
+        self.settings_open = false;
+        self.history_open = false;
+        self.details = None;
+        self.editor = None;
+        match panel {
+            "general" | "apparence" | "compte" => {
+                self.settings_open = true;
+                self.settings_tab = ["general", "apparence", "compte"].iter().position(|t| *t == panel).unwrap_or(0);
+            }
+            "historique" => self.history_open = true,
+            p if p.starts_with("ami:") => {
+                let name = &p[4..];
+                self.details = self.core.lock().friends.iter().find(|f| f.name == name).map(|f| f.id.clone());
+            }
+            _ => {}
+        }
+    }
+
     /// Démo : ouvre l'éditeur de halos avec ces halos (le premier choisi).
     #[doc(hidden)]
     pub fn demo_editor(&mut self, halos: Vec<Halo>) {
@@ -465,41 +487,31 @@ impl App {
                 self.user = name.clone();
             }
         }
-        centered(ui, 340.0, if register { 520.0 } else { 420.0 }, |ui| {
+        // Épuré : le texte d'aide est dans les champs, rien d'autre autour
+        centered(ui, 320.0, if register { 400.0 } else { 330.0 }, |ui| {
             ui.vertical_centered(|ui| {
-                theme::logo(ui, &p, 52.0);
-                ui.add_space(14.0);
-                ui.label(RichText::new("Transfert Fichier").font(title_font(26.0)));
-                ui.add_space(-2.0);
-                let sub = if register { "Créez votre compte pour commencer." } else { "Content de vous revoir." };
+                theme::logo(ui, &p, 48.0);
+                ui.add_space(12.0);
+                ui.label(RichText::new("Transfert Fichier").font(title_font(24.0)));
+                ui.add_space(-4.0);
+                // Compte existant : son nom ; sinon une invitation à le créer
+                let sub = if register { "Créez votre compte" } else { self.user.as_str() };
                 ui.label(RichText::new(sub).color(p.muted));
             });
-            ui.add_space(20.0);
+            ui.add_space(18.0);
             let w = ui.available_width();
-            let label = |ui: &mut egui::Ui, t: &str| {
-                ui.label(RichText::new(t).small().color(p.muted));
-                ui.add_space(-4.0);
-            };
             if register {
-                label(ui, "Votre nom (vu par vos amis)");
-                ui.add(theme::field(&mut self.user, "ex. Lucas", &p).desired_width(w));
-            } else {
-                label(ui, "Compte");
-                ui.label(RichText::new(&self.user).font(title_font(16.0)));
+                ui.add(theme::field(&mut self.user, "Votre nom", &p).desired_width(w)).on_hover_text("Le nom que verront vos amis");
             }
-            ui.add_space(4.0);
-            label(ui, "Mot de passe");
-            let pass = ui.add(theme::field(&mut self.pass, "••••••••", &p).password(true).desired_width(w));
+            let hint = if register { "Mot de passe (8 caractères min.)" } else { "Mot de passe" };
+            let pass = ui.add(theme::field(&mut self.pass, hint, &p).password(true).desired_width(w));
             let mut enter = pass.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if register {
-                ui.add_space(4.0);
-                label(ui, "Confirmer le mot de passe");
-                let p2 = ui.add(theme::field(&mut self.pass2, "••••••••", &p).password(true).desired_width(w));
+                let p2 = ui.add(theme::field(&mut self.pass2, "Confirmer le mot de passe", &p).password(true).desired_width(w));
                 enter = p2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.label(RichText::new("8 caractères minimum. Il ne peut pas être récupéré : notez-le bien.").small().color(p.muted));
             }
-            ui.checkbox(&mut self.remember, RichText::new("Rester connecté 30 jours sur ce PC").color(p.muted));
-            ui.add_space(6.0);
+            ui.checkbox(&mut self.remember, RichText::new("Rester connecté").color(p.muted)).on_hover_text("30 jours sur ce PC, même après avoir fermé l'application");
+            ui.add_space(4.0);
 
             let mismatch = register && !self.pass2.is_empty() && self.pass != self.pass2;
             // Vérifié ici : un nom refusé par le cœur effaçait les deux mots de passe saisis
@@ -532,15 +544,13 @@ impl App {
             if let Some(e) = &v.auth_error {
                 ui.colored_label(p.danger, e);
             }
-            ui.add_space(10.0);
-            ui.vertical_centered(|ui| {
-                let note = if register {
-                    "Votre compte reste sur ce PC : aucune inscription en ligne."
-                } else {
-                    "Vos fichiers vont directement chez vos amis, chiffrés de bout en bout."
-                };
-                ui.label(RichText::new(note).small().color(p.muted));
-            });
+            // Le seul avertissement qui compte : le mot de passe perdu l'est pour de bon
+            if register && !mismatch && !short {
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Notez-le : il ne peut pas être récupéré.").small().color(p.muted));
+                });
+            }
         });
     }
 
@@ -645,7 +655,7 @@ impl App {
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(format!("Bienvenue, {}", me.name)).font(title_font(28.0)));
             ui.add_space(2.0);
-            ui.label(RichText::new("Pour envoyer des fichiers, commencez par ajouter un ami.").color(p.muted));
+            ui.label(RichText::new("Ajoutez un ami pour commencer.").color(p.muted));
             ui.add_space(18.0);
             if theme::primary_button(ui, &p, "Ajouter un ami", true, Some(220.0)).clicked() {
                 self.friends_open = true;
@@ -669,17 +679,13 @@ impl App {
         if let Some(f) = &friend {
             if !f.online {
                 ui.add_space(2.0);
-                ui.label(RichText::new("Hors ligne : l'envoi partira dès son retour (gardez l'application ouverte).").small().color(p.muted));
+                ui.label(RichText::new("Hors ligne : l'envoi partira dès son retour.").small().color(p.muted));
             }
         }
         ui.add_space(14.0);
 
-        let title = match &friend {
-            _ if hovering => "Relâchez pour envoyer",
-            Some(_) => "Déposez vos fichiers ici",
-            None => "Déposez vos fichiers ici",
-        };
-        let sub = if hovering { "" } else { "fichiers ou dossiers · ou cliquez pour choisir des fichiers" };
+        let title = if hovering { "Relâchez pour envoyer" } else { "Déposez fichiers ou dossiers ici" };
+        let sub = if hovering { "" } else { "ou cliquez pour les choisir" };
         if drop_zone(ui, &p, hovering, title, sub).clicked() {
             let mut dialog = rfd::FileDialog::new();
             if let Some(f) = &friend {
@@ -993,17 +999,22 @@ impl App {
     fn add_friend_box(&mut self, ui: &mut egui::Ui, v: &View, w: f32) {
         let p = self.p;
         theme::card(ui, &p, false, |ui| {
-            ui.label(RichText::new("Lien de votre ami").small().color(p.muted));
+            // Son lien : un champ et « Ajouter » sur la même ligne
             let inner = ui.available_width();
-            let r = ui.add(theme::field(&mut self.add_input, "tf://ami/…", &p).desired_width(inner));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let can = !self.add_input.trim().is_empty();
-            if (theme::primary_button(ui, &p, "Ajouter", can, Some(inner)).clicked() || enter) && can {
+            let mut go = false;
+            ui.horizontal(|ui| {
+                let can = !self.add_input.trim().is_empty();
+                let r = ui.add(theme::field(&mut self.add_input, "Lien de votre ami", &p).desired_width(inner - 86.0));
+                go = can && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if theme::primary_button(ui, &p, "Ajouter", can, Some(78.0)).clicked() && can {
+                    go = true;
+                }
+            });
+            if go {
                 self.core.send(Cmd::AddFriend(std::mem::take(&mut self.add_input)));
             }
-            ui.add_space(8.0);
-            ui.label(RichText::new("Ou envoyez-lui votre lien :").small().color(p.muted));
-            // Un lien expiré ne doit plus pouvoir être copié : on en propose un nouveau
+            ui.add_space(4.0);
+            // Le mien : à copier ; un lien expiré ne doit plus pouvoir l'être, on en propose un nouveau
             match v.invite.as_ref().filter(|(_, exp)| *exp > unix_now() + 60) {
                 None => {
                     if theme::ghost_button_sized(ui, &p, "Créer mon lien d'ami", p.text, Some(inner)).clicked() {
@@ -1011,18 +1022,21 @@ impl App {
                     }
                 }
                 Some((link, expires)) => {
+                    let left = fmt_duration(expires.saturating_sub(unix_now()) as f64);
+                    let copy = theme::ghost_button_sized(ui, &p, "Copier mon lien d'ami", p.text, Some(inner)).on_hover_text(format!("Valable encore {left}"));
+                    if copy.clicked() {
+                        ui.ctx().copy_text(link.clone());
+                        self.local_notice("Lien d'ami copié", false);
+                    }
                     ui.horizontal(|ui| {
-                        let half = (inner - 8.0) / 2.0;
-                        if theme::primary_button(ui, &p, "Copier mon lien", true, Some(half)).clicked() {
-                            ui.ctx().copy_text(link.clone());
-                            self.local_notice("Lien d'ami copié", false);
-                        }
-                        if theme::ghost_button_sized(ui, &p, "Désactiver", p.danger, Some(half)).clicked() {
-                            self.core.send(Cmd::RevokeInvites);
-                        }
+                        ui.label(RichText::new(format!("Valable {left}")).small().color(p.muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let r = ui.add(egui::Button::new(RichText::new("Désactiver").small().color(p.muted)).frame(false));
+                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Votre lien ne fonctionnera plus").clicked() {
+                                self.core.send(Cmd::RevokeInvites);
+                            }
+                        });
                     });
-                    let left = expires.saturating_sub(unix_now());
-                    ui.label(RichText::new(format!("Valable encore {}.", fmt_duration(left as f64))).small().color(p.muted));
                 }
             }
         });
@@ -1116,19 +1130,17 @@ impl App {
                         self.core.send(Cmd::RenameFriend { who: f.id.clone(), alias: text.trim().to_string() });
                     }
                 }
-                let note = match &f.alias {
-                    Some(_) => format!("Son nom : {}. Le nom que vous choisissez ne se voit que chez vous.", f.own_name),
-                    None => "Donnez-lui un nom à vous si deux amis se ressemblent : il ne se voit que chez vous.".to_string(),
-                };
-                ui.label(RichText::new(note).small().color(p.muted));
+                // (Visible seulement chez vous)
+                if f.alias.is_some() {
+                    ui.label(RichText::new(format!("Son nom : {}", f.own_name)).small().color(p.muted));
+                }
                 if let Some(s) = &f.similar {
                     ui.label(RichText::new(format!("⚠ Nom proche de : {s}")).small().color(p.warn));
                 }
                 ui.add_space(6.0);
                 theme::section(ui, &p, "Numéro de sécurité");
-                ui.label(RichText::new(&f.safety).font(title_font(20.0)).extra_letter_spacing(1.0));
-                ui.label(RichText::new("Identique chez vous deux : comparez-le de vive voix, par téléphone ou en visio.").small().color(p.muted));
-                ui.label(RichText::new(format!("Empreinte de sa clé : {}", f.fingerprint)).small().color(p.muted));
+                ui.label(RichText::new(&f.safety).font(title_font(17.0)).extra_letter_spacing(0.5)).on_hover_text(format!("Empreinte de sa clé : {}", f.fingerprint));
+                ui.label(RichText::new("Le même chez vous deux : comparez-le de vive voix.").small().color(p.muted));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if f.status == KeyStatus::Trusted && theme::primary_button(ui, &p, "Les numéros correspondent", true, None).clicked() {
@@ -1291,7 +1303,7 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            // (Assez large pour les sept miniatures d'ambiance par rangée)
+            // (Assez large pour six miniatures de thème par rangée)
             .default_width(600.0)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .id(egui::Id::unique("fenetre-parametres"))
@@ -1318,9 +1330,8 @@ impl App {
                     self_account(ui, &p, v, &mut self.pwd_old, &mut self.pwd_new, &mut self.pwd_new2, &mut pwd, &mut logout, self.updates.as_ref(), self.core.config_dir());
                     return;
                 }
-                theme::section(ui, &p, "Réception");
                 egui::Grid::new("params").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Dossier de réception").color(p.muted));
+                    ui.label(RichText::new("Réception").color(p.muted));
                     ui.horizontal(|ui| {
                         ui.label(short_path(&draft.download_dir)).on_hover_text(draft.download_dir.display().to_string());
                         if theme::ghost_button(ui, &p, "Changer…", p.text).clicked() {
@@ -1332,23 +1343,23 @@ impl App {
                     ui.end_row();
 
                     ui.label("");
-                    ui.checkbox(&mut draft.ask_each_time, "Demander où enregistrer chaque fichier");
+                    ui.checkbox(&mut draft.ask_each_time, "Demander où enregistrer");
                     ui.end_row();
 
                     ui.label("");
-                    ui.checkbox(&mut draft.open_when_done, "Afficher le dossier quand un fichier est reçu");
+                    ui.checkbox(&mut draft.open_when_done, "Ouvrir le dossier à la réception");
                     ui.end_row();
 
                     ui.label(RichText::new("Windows").color(p.muted));
-                    ui.checkbox(&mut draft.notifications, "Notification quand quelqu'un veut m'envoyer quelque chose");
+                    ui.checkbox(&mut draft.notifications, "Notifications").on_hover_text("Quand quelqu'un veut vous envoyer un fichier ou devenir votre ami");
                     ui.end_row();
 
                     ui.label("");
-                    ui.checkbox(&mut draft.start_with_windows, "Lancer l'application au démarrage de Windows");
+                    ui.checkbox(&mut draft.start_with_windows, "Lancer au démarrage");
                     ui.end_row();
 
-                    ui.label(RichText::new("Liens d'ami").color(p.muted));
-                    ui.add(egui::DragValue::new(&mut draft.invite_hours).range(1..=720).suffix(" h de validité"));
+                    ui.label(RichText::new("Liens d'ami").color(p.muted)).on_hover_text("Durée de validité de votre lien d'ami");
+                    ui.add(egui::DragValue::new(&mut draft.invite_hours).range(1..=720).suffix(" h"));
                     ui.end_row();
                 });
                 });
@@ -1833,7 +1844,7 @@ fn rgb(c: [u8; 3]) -> Color32 {
 
 /// Onglet « Apparence » : des halos (thèmes prêts ou personnels) ou une couleur pour toute l'application.
 fn appearance(ui: &mut egui::Ui, p: &Palette, s: &mut Settings, editor: &mut Option<HaloEditor>) {
-    theme::section(ui, p, "Apparence");
+    ui.add_space(2.0);
     let gap = 12.0;
     let w = ((ui.available_width() - gap) / 2.0).floor();
     let (hp, hs) = match s.look.custom_theme() {
@@ -1843,31 +1854,27 @@ fn appearance(ui: &mut egui::Ui, p: &Palette, s: &mut Settings, editor: &mut Opt
     let (cp, cs) = theme::resolve(s.theme, &tf_core::Look { mode: LookMode::Couleur, ..s.look.clone() });
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        if mode_card(ui, p, w, &hs, hp.accent, "Halos lumineux", "Des lueurs sur fond noir", s.look.mode == LookMode::Halos).clicked() {
+        if mode_card(ui, p, w, &hs, hp.accent, "Halos", s.look.mode == LookMode::Halos).clicked() {
             s.look.mode = LookMode::Halos;
         }
-        if mode_card(ui, p, w, &cs, cp.accent, "Couleur", "Une couleur pour toute l'application", s.look.mode == LookMode::Couleur).clicked() {
+        if mode_card(ui, p, w, &cs, cp.accent, "Couleur", s.look.mode == LookMode::Couleur).clicked() {
             s.look.mode = LookMode::Couleur;
         }
     });
     ui.add_space(14.0);
 
     if s.look.mode == LookMode::Couleur {
-        theme::section(ui, p, "Couleur de l'application");
         ui.horizontal_top(|ui| {
             ui.spacing_mut().slider_width = 170.0;
             let mut c = rgb(s.look.color);
             if egui::widgets::color_picker::color_picker_color32(ui, &mut c, egui::widgets::color_picker::Alpha::Opaque) {
                 s.look.color = [c.r(), c.g(), c.b()];
             }
-            ui.add_space(12.0);
-            ui.add(egui::Label::new(RichText::new("Le fond et les boutons prennent cette couleur. Une couleur sombre est éclaircie sur les boutons pour rester lisible.").small().color(p.muted)).wrap());
         });
         return;
     }
 
     // Thèmes prêts, puis ceux de l'utilisateur, puis « Personnaliser »
-    theme::section(ui, p, "Thèmes");
     const PER_ROW: usize = 6;
     let gap = 8.0;
     let w = ((ui.available_width() - gap * (PER_ROW as f32 - 1.0)) / PER_ROW as f32).floor();
@@ -1919,8 +1926,6 @@ fn appearance(ui: &mut egui::Ui, p: &Palette, s: &mut Settings, editor: &mut Opt
                 s.look.custom = None;
             }
         });
-    } else {
-        ui.label(RichText::new("« Personnaliser » : posez vos propres halos sur l'application et enregistrez-les comme un nouveau thème.").small().color(p.muted));
     }
     if open_editor {
         // Point de départ : les halos du thème choisi
@@ -1933,10 +1938,9 @@ fn appearance(ui: &mut egui::Ui, p: &Palette, s: &mut Settings, editor: &mut Opt
     }
 }
 
-/// Grand choix « Halos » / « Couleur » : un aperçu, un titre et une ligne d'explication.
-#[allow(clippy::too_many_arguments)]
-fn mode_card(ui: &mut egui::Ui, p: &Palette, w: f32, scene: &Scene, accent: Color32, title: &str, sub: &str, selected: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 132.0), Sense::click());
+/// Grand choix « Halos » / « Couleur » : un aperçu et son nom.
+fn mode_card(ui: &mut egui::Ui, p: &Palette, w: f32, scene: &Scene, accent: Color32, title: &str, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 116.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let preview = egui::Rect::from_min_size(rect.min, vec2(w, 84.0));
     let painter = ui.painter_at(rect);
@@ -1947,11 +1951,11 @@ fn mode_card(ui: &mut egui::Ui, p: &Palette, w: f32, scene: &Scene, accent: Colo
     painter.rect_filled(b, 6.0, accent);
     let stroke = if selected { Stroke::new(2.0, accent) } else { Stroke::new(1.0, if resp.hovered() { p.line_strong } else { p.line }) };
     painter.rect_stroke(rect, 12.0, stroke, StrokeKind::Inside);
-    painter.text(pos2(rect.left() + 14.0, preview.bottom() + 15.0), Align2::LEFT_CENTER, title, title_font(14.5), p.text);
-    painter.text(pos2(rect.left() + 14.0, preview.bottom() + 34.0), Align2::LEFT_CENTER, sub, egui::FontId::proportional(12.0), p.muted);
+    let mid = (preview.bottom() + rect.bottom()) / 2.0;
+    painter.text(pos2(rect.left() + 14.0, mid), Align2::LEFT_CENTER, title, title_font(14.5), p.text);
     if selected {
-        painter.circle_filled(pos2(rect.right() - 16.0, preview.bottom() + 15.0), 7.0, accent);
-        painter.text(pos2(rect.right() - 16.0, preview.bottom() + 15.0), Align2::CENTER_CENTER, "✔", egui::FontId::proportional(9.0), p.bg);
+        painter.circle_filled(pos2(rect.right() - 16.0, mid), 7.0, accent);
+        painter.text(pos2(rect.right() - 16.0, mid), Align2::CENTER_CENTER, "✔", egui::FontId::proportional(9.0), p.bg);
     }
     resp
 }
@@ -2041,14 +2045,15 @@ fn self_account(
 ) {
     if let Some(me) = &v.me {
         theme::section(ui, p, "Mon compte");
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(&me.name).font(title_font(15.0)));
-            ui.label(RichText::new(format!("· empreinte {}", me.fingerprint)).small().color(p.muted));
-        });
+        // Le nom et « Se déconnecter » sur une seule ligne
         ui.horizontal(|ui| {
-            if theme::ghost_button(ui, p, "Se déconnecter", p.danger).clicked() {
-                *logout = true;
-            }
+            theme::avatar(ui, p, &me.name, 32.0, None);
+            ui.label(RichText::new(&me.name).font(title_font(15.0))).on_hover_text(format!("Empreinte de votre clé : {}", me.fingerprint));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::ghost_button(ui, p, "Se déconnecter", p.danger).clicked() {
+                    *logout = true;
+                }
+            });
         });
         egui::CollapsingHeader::new(RichText::new("Changer le mot de passe").color(p.muted)).show(ui, |ui| {
             ui.add(theme::field(pwd_old, "Mot de passe actuel", p).password(true));
@@ -2066,7 +2071,6 @@ fn self_account(
             }
         });
 
-        ui.label(RichText::new("Avec « Rester connecté », vous restez connecté 30 jours sur ce PC, même après avoir fermé l'application.").small().color(p.muted));
     }
 
     ui.add_space(10.0);

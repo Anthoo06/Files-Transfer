@@ -20,6 +20,8 @@ struct Script {
     appearance: Option<Settings>,
     /// Éditeur de halos avec ces halos
     editor: Option<Vec<Halo>>,
+    /// Panneau à ouvrir (voir App::demo_panel)
+    panel: Option<String>,
     friends: Option<(bool, bool)>,
     update: bool,
     quit: bool,
@@ -56,6 +58,9 @@ impl eframe::App for Demo {
             }
             if let Some(h) = s.editor.take() {
                 self.app.demo_editor(h);
+            }
+            if let Some(panel) = s.panel.take() {
+                self.app.demo_panel(&panel);
             }
             if let Some(path) = s.shot.take() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| save_png(&path, &img))));
@@ -241,6 +246,15 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     shot("apparence-5-couleur-app.png");
     alice.send(Cmd::SaveSettings(base.clone()));
     std::thread::sleep(Duration::from_millis(400));
+
+    // Chaque panneau (« panneau-*.png »)
+    for panel in ["general", "apparence", "compte", "historique", "ami:bob"] {
+        set(&|s| s.panel = Some(panel.to_string()));
+        std::thread::sleep(Duration::from_millis(700));
+        shot(&format!("panneau-{}.png", panel.replace(':', "-")));
+    }
+    set(&|s| s.panel = Some("rien".to_string()));
+    std::thread::sleep(Duration::from_millis(300));
 
     set(&|s| s.update = true);
     std::thread::sleep(Duration::from_millis(500));
