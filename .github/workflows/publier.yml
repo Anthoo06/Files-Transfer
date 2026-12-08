@@ -32,8 +32,9 @@ jobs:
             exit 1
           }
 
+      # Tests et exécutable dans le même mode (optimisé) : tout n'est compilé qu'une fois
       - name: Tests
-        run: cargo test --workspace --lib
+        run: cargo test --release --workspace --lib
 
       - name: Compiler
         run: cargo build --release -p tf-app

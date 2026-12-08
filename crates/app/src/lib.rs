@@ -225,7 +225,11 @@ impl App {
     }
 
     fn local_notice(&self, text: &str, error: bool) {
-        self.core.model.lock().unwrap().notices.push(tf_core::Notice { text: text.into(), error, at: Instant::now() });
+        let mut m = self.core.model.lock().unwrap();
+        m.notices.push(tf_core::Notice { text: text.into(), error, at: Instant::now() });
+        if m.notices.len() > 8 {
+            m.notices.remove(0);
+        }
     }
 }
 
@@ -549,11 +553,22 @@ impl App {
                 }
                 Status::Done if t.dir == Dir::In => {
                     if let Some(path) = &t.path {
+                        let missing = |s: &Self| {
+                            s.local_notice(&format!("« {} » n'est plus à cet endroit (déplacé ou supprimé)", t.name), true);
+                        };
                         if theme::ghost_button(ui, &p, "Dans le dossier", p.text).clicked() {
-                            reveal(path);
+                            if path.exists() {
+                                reveal(path);
+                            } else {
+                                missing(self);
+                            }
                         }
-                        if theme::ghost_button(ui, &p, "Ouvrir", p.text).clicked() && confirm_open(path, &t.peer) {
-                            open_path(path);
+                        if theme::ghost_button(ui, &p, "Ouvrir", p.text).clicked() {
+                            if !path.exists() {
+                                missing(self);
+                            } else if confirm_open(path, &t.peer) {
+                                open_path(path);
+                            }
                         }
                     }
                 }
@@ -719,7 +734,8 @@ impl App {
             }
             ui.add_space(8.0);
             ui.label(RichText::new("Ou envoyez-lui votre lien :").small().color(p.muted));
-            match &v.invite {
+            // Un lien expiré ne doit plus pouvoir être copié : on en propose un nouveau
+            match v.invite.as_ref().filter(|(_, exp)| *exp > unix_now() + 60) {
                 None => {
                     if theme::ghost_button_sized(ui, &p, "Créer mon lien d'ami", p.text, Some(inner)).clicked() {
                         self.core.send(Cmd::CreateInvite);
@@ -969,12 +985,22 @@ impl App {
         }
         if logout {
             self.core.send(Cmd::Logout);
+            // Rien du compte précédent ne doit rester à l'écran
             self.selected = None;
             self.settings_open = false;
+            self.friends_open = false;
+            self.adding = false;
+            self.pending.clear();
+            self.details = None;
+            self.confirm_remove = None;
+            self.add_input.clear();
         }
-        if !open {
+        if !open || !self.settings_open {
             self.settings_open = false;
             self.draft = None;
+            // Les mots de passe saisis ne restent pas en mémoire
+            self.pwd_old.clear();
+            self.pwd_new.clear();
         }
     }
 
@@ -1018,7 +1044,16 @@ impl App {
         let Some(u) = self.updates.clone() else { return };
         let state = u.get();
         let (title, sub, release) = match &state {
-            update::State::Available(r) => (format!("Nouvelle version {} disponible", r.version), "Vous avez la version ".to_string() + update::VERSION, Some(r.clone())),
+            update::State::Available(r) => {
+                // Prévenir : le redémarrage coupe les transferts (ils reprennent tout seuls ensuite)
+                let busy = self.core.model.lock().unwrap().transfers.iter().any(|t| matches!(t.status, Status::Transferring | Status::Accepted));
+                let sub = if busy {
+                    "Les transferts en cours reprendront tout seuls après le redémarrage".to_string()
+                } else {
+                    format!("Vous avez la version {}", update::VERSION)
+                };
+                (format!("Nouvelle version {} disponible", r.version), sub, Some(r.clone()))
+            }
             update::State::Downloading { release, .. } => (format!("Téléchargement de la version {}…", release.version), String::new(), None),
             update::State::Installed => ("Mise à jour installée : redémarrage…".to_string(), String::new(), None),
             update::State::Failed { release: Some(r), error } => ("La mise à jour n'a pas pu s'installer".to_string(), error.clone(), Some(r.clone())),
