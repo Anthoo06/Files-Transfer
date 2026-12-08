@@ -4251,7 +4251,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proto"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5303,7 +5303,7 @@ dependencies = [
 
 [[package]]
 name = "tf-app"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "eframe",
@@ -5320,7 +5320,7 @@ dependencies = [
 
 [[package]]
 name = "tf-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "blake2",
