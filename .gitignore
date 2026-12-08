@@ -1,0 +1,14 @@
+﻿# Compilation
+/target/
+**/target/
+
+# Ancienne version web
+node_modules/
+data/
+
+# Réglages locaux de l'éditeur / de Claude
+.claude/
+
+# Fichiers temporaires
+*.tfpart
+*.tmp

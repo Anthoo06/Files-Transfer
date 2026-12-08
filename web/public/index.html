@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Transfert Fichier</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <!-- Écran de connexion -->
+  <section id="auth" class="auth hidden">
+    <div class="auth-card">
+      <div class="brand big"><img src="icon.svg" alt="" /> Transfert Fichier</div>
+      <p class="muted">Envoyez des fichiers de n'importe quelle taille à vos amis, directement d'appareil à appareil.</p>
+      <div class="tabs">
+        <button class="tab active" data-mode="login">Connexion</button>
+        <button class="tab" data-mode="register">Créer un compte</button>
+      </div>
+      <form id="auth-form">
+        <label>Nom d'utilisateur<input id="auth-user" autocomplete="username" required /></label>
+        <label>Mot de passe<input id="auth-pass" type="password" autocomplete="current-password" required /></label>
+        <p id="auth-error" class="error"></p>
+        <button class="btn primary" type="submit" id="auth-submit">Se connecter</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Application -->
+  <section id="app" class="app hidden">
+    <header class="topbar">
+      <div class="brand"><img src="icon.svg" alt="" /> Transfert Fichier</div>
+      <div class="me">
+        <span id="conn-dot" class="dot"></span>
+        <span id="me-name"></span>
+        <button class="btn ghost small" id="logout">Déconnexion</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <aside class="sidebar">
+        <form id="add-friend" class="add-friend">
+          <input id="add-friend-name" placeholder="Ajouter un ami (nom)" autocomplete="off" />
+          <button class="btn primary small" type="submit">Ajouter</button>
+        </form>
+
+        <div id="requests-in-box" class="box hidden">
+          <h3>Demandes reçues</h3>
+          <ul id="requests-in" class="list"></ul>
+        </div>
+
+        <div class="box">
+          <h3>Amis</h3>
+          <ul id="friends" class="list"></ul>
+          <p id="no-friends" class="muted small">Aucun ami pour l'instant. Ajoutez quelqu'un par son nom d'utilisateur.</p>
+        </div>
+
+        <div id="requests-out-box" class="box hidden">
+          <h3>Invitations envoyées</h3>
+          <ul id="requests-out" class="list"></ul>
+        </div>
+      </aside>
+
+      <main class="main">
+        <div id="send-panel" class="card send-panel">
+          <div id="send-empty" class="send-empty">
+            <h2>Choisissez un ami</h2>
+            <p class="muted">Sélectionnez un ami en ligne dans la liste pour lui envoyer des fichiers.</p>
+          </div>
+          <div id="send-ready" class="hidden">
+            <h2>Envoyer à <span id="target-name"></span></h2>
+            <label id="drop" class="drop">
+              <input id="file-input" type="file" multiple hidden />
+              <div class="drop-icon">⇪</div>
+              <div><strong>Déposez des fichiers ici</strong> ou cliquez pour choisir</div>
+              <div class="muted small">Aucune limite de taille</div>
+            </label>
+            <p id="target-offline" class="muted small hidden">Cet ami est hors ligne : il doit avoir l'application ouverte pour recevoir.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Transferts</h2>
+            <button class="btn ghost small" id="clear-done">Effacer les terminés</button>
+          </div>
+          <ul id="transfers" class="transfers"></ul>
+          <p id="no-transfers" class="muted small">Aucun transfert pour l'instant.</p>
+        </div>
+      </main>
+    </div>
+  </section>
+
+  <div id="toasts" class="toasts"></div>
+
+  <template id="transfer-tpl">
+    <li class="transfer">
+      <div class="tr-top">
+        <span class="tr-dir"></span>
+        <div class="tr-info">
+          <div class="tr-name"></div>
+          <div class="tr-meta muted small"></div>
+        </div>
+        <div class="tr-actions"></div>
+      </div>
+      <ol class="steps">
+        <li data-step="0">Demande</li>
+        <li data-step="1">Acceptation</li>
+        <li data-step="2">Connexion</li>
+        <li data-step="3">Transfert</li>
+        <li data-step="4">Terminé</li>
+      </ol>
+      <div class="bar"><div class="bar-fill"></div></div>
+      <div class="tr-status small"></div>
+    </li>
+  </template>
+
+  <script src="app.js"></script>
+</body>
+</html>

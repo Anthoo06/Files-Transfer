@@ -1,0 +1,212 @@
+//! Démo scriptée de l'interface : des comptes de test reliés en direct sur ce PC
+//! (alice dans la fenêtre, les autres sans interface) et des captures d'écran.
+//!
+//! `cargo run -p tf-app --example demo -- <dossier des captures>`
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use tf_app::App;
+use tf_core::{Cmd, ConnState, Core, Dir, Model, Settings, Status, Theme};
+
+#[derive(Default)]
+struct Script {
+    shot: Option<PathBuf>,
+    select: Option<String>,
+    settings: Option<bool>,
+    friends: Option<(bool, bool)>,
+    update: bool,
+    quit: bool,
+}
+
+struct Demo {
+    app: App,
+    script: Arc<Mutex<Script>>,
+}
+
+impl eframe::App for Demo {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        {
+            let mut s = self.script.lock().unwrap();
+            if let Some(name) = s.select.take() {
+                self.app.select(&name);
+            }
+            if let Some((open, adding)) = s.friends.take() {
+                self.app.open_friends(open, adding);
+            }
+            if std::mem::take(&mut s.update) {
+                self.app.demo_update(&ctx);
+            }
+            if let Some(open) = s.settings.take() {
+                self.app.open_settings(open);
+            }
+            if let Some(path) = s.shot.take() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| save_png(&path, &img))));
+            }
+            if s.quit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        self.app.ui(ui, frame);
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn on_exit(&mut self) {
+        eframe::App::on_exit(&mut self.app);
+    }
+}
+
+fn save_png(path: &Path, img: &egui::ColorImage) {
+    let f = std::fs::File::create(path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), img.resolution()[0] as u32, img.resolution()[1] as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().unwrap();
+    w.write_image_data(img.as_raw()).unwrap();
+    println!("capture : {}", path.display());
+}
+
+fn client(root: &Path, name: &str, repaint: Arc<dyn Fn() + Send + Sync>) -> Core {
+    let cfg = root.join(name);
+    let s = Settings { local_only: true, download_dir: root.join(name).join("recus"), theme: Theme::Horizon, ..Settings::default() };
+    s.save(&cfg).unwrap();
+    Core::start(cfg, repaint)
+}
+
+fn wait(core: &Core, what: &str, f: impl Fn(&Model) -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !f(&core.model.lock().unwrap()) {
+        assert!(Instant::now() < end, "délai dépassé : {what}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn main() -> eframe::Result {
+    // SAFETY : au démarrage, avant tout autre fil d'exécution
+    unsafe { std::env::set_var("TF_SANS_MAJ", "1") };
+    let out = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "captures".into()));
+    std::fs::create_dir_all(&out).unwrap();
+    let root = std::env::temp_dir().join(format!("tf-demo-{:x}", rand_u64()));
+
+    let script = Arc::new(Mutex::new(Script::default()));
+    let s2 = script.clone();
+    let root2 = root.clone();
+    eframe::run_native(
+        "Transfert Fichier (démo)",
+        tf_app::native_options(),
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            let alice = client(&root2, "alice", Arc::new(move || ctx.request_repaint()));
+            let a2 = alice.clone();
+            std::thread::spawn(move || run_script(a2, &root2, &out, s2));
+            Ok(Box::new(Demo { app: App::new(&cc.egui_ctx, alice), script }))
+        }),
+    )?;
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+fn rand_u64() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+}
+
+/// `a` crée son lien d'ami, `b` le colle, `a` accepte (ou non).
+fn befriend(a: &Core, b: &Core, b_name: &str, accept: bool) {
+    a.model.lock().unwrap().invite = None;
+    a.send(Cmd::CreateInvite);
+    wait(a, "lien", |m| m.invite.is_some());
+    let link = a.model.lock().unwrap().invite.clone().unwrap().0;
+    b.send(Cmd::AddFriend(link));
+    wait(a, "demande", |m| m.requests_in.iter().any(|r| r.name == b_name));
+    if accept {
+        a.send(Cmd::RespondRequest { user: b_name.into(), accept: true });
+        wait(b, "ami", |m| m.friends.iter().any(|f| f.online));
+    }
+}
+
+fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) {
+    let set = |f: &dyn Fn(&mut Script)| f(&mut script.lock().unwrap());
+    let shot = |name: &str| {
+        let p = out.join(name);
+        set(&|s| s.shot = Some(p.clone()));
+        std::thread::sleep(Duration::from_millis(700));
+    };
+    let none: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let bob = client(root, "bob", none.clone());
+    let chloe = client(root, "chloe", none.clone());
+    let dina = client(root, "dina", none);
+    std::thread::sleep(Duration::from_millis(800));
+    shot("1-connexion.png");
+
+    for (c, u) in [(&alice, "alice"), (&bob, "bob"), (&chloe, "chloe"), (&dina, "dina")] {
+        c.send(Cmd::Register { user: u.into(), pass: format!("motdepasse-{u}"), remember: false });
+    }
+    for c in [&alice, &bob, &chloe, &dina] {
+        wait(c, "inscription", |m| m.me.is_some() && m.conn == ConnState::Connected);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    shot("2-bienvenue.png");
+    // Amis : bob et dina ; chloé attend une réponse
+    befriend(&alice, &bob, "bob", true);
+    befriend(&alice, &dina, "dina", true);
+    befriend(&alice, &chloe, "chloe", false);
+    dina.send(Cmd::Shutdown); // dina apparaît hors ligne
+    // Fichiers : un petit déjà reçu par bob, un gros en cours, un entrant à accepter
+    let files = root.join("fichiers");
+    std::fs::create_dir_all(&files).unwrap();
+    let small = files.join("Photos Lisbonne.zip");
+    std::fs::write(&small, vec![7u8; 18 * 1024 * 1024]).unwrap();
+    let big = files.join("Montage vacances 4K.mp4");
+    std::fs::File::create(&big).unwrap().set_len(6 * 1024 * 1024 * 1024).unwrap();
+    let doc = files.join("Devis cuisine.pdf");
+    std::fs::write(&doc, vec![1u8; 2_400_000]).unwrap();
+
+    let accept_next = |n: usize| {
+        wait(&bob, "offre", |m| m.transfers.iter().filter(|t| t.dir == Dir::In).count() >= n && m.transfers.iter().any(|t| t.status == Status::Incoming));
+        let id = bob.model.lock().unwrap().transfers.iter().find(|t| t.status == Status::Incoming).unwrap().id;
+        bob.send(Cmd::Accept { id, dest: None });
+        id
+    };
+    alice.send(Cmd::Send { to: "bob".into(), paths: vec![small] });
+    let id = accept_next(1);
+    wait(&alice, "envoi terminé", |m| m.transfers.iter().any(|t| t.id == id && t.status == Status::Done));
+    alice.send(Cmd::Send { to: "bob".into(), paths: vec![big] });
+    accept_next(2);
+    bob.send(Cmd::Send { to: "alice".into(), paths: vec![doc] });
+    wait(&alice, "offre reçue", |m| m.transfers.iter().any(|t| t.status == Status::Incoming));
+
+    set(&|s| s.select = Some("bob".into()));
+    std::thread::sleep(Duration::from_millis(1800));
+    shot("3-principal.png");
+
+    set(&|s| s.friends = Some((true, true)));
+    std::thread::sleep(Duration::from_millis(700));
+    shot("4-amis.png");
+    set(&|s| s.friends = Some((false, false)));
+    std::thread::sleep(Duration::from_millis(400));
+
+    set(&|s| s.update = true);
+    std::thread::sleep(Duration::from_millis(500));
+    shot("9-mise-a-jour.png");
+
+    set(&|s| s.settings = Some(true));
+    std::thread::sleep(Duration::from_millis(500));
+    shot("5-parametres.png");
+    set(&|s| s.settings = Some(false));
+
+    for (i, (theme, name)) in [(Theme::Aurore, "aurore"), (Theme::Crepuscule, "crepuscule"), (Theme::Abysse, "abysse")].into_iter().enumerate() {
+        let mut st = alice.model.lock().unwrap().settings.clone();
+        st.theme = theme;
+        alice.send(Cmd::SaveSettings(st));
+        std::thread::sleep(Duration::from_millis(800));
+        shot(&format!("{}-{name}.png", i + 6));
+    }
+
+    for c in [&bob, &chloe] {
+        c.send(Cmd::Shutdown);
+    }
+    set(&|s| s.quit = true);
+}

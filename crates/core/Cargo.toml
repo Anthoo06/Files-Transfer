@@ -1,0 +1,24 @@
+[package]
+name = "tf-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "tf_core"
+
+[dependencies]
+proto.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+hex.workspace = true
+rand.workspace = true
+directories = "5"
+iroh.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+blake2.workspace = true

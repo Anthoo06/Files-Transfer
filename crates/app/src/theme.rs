@@ -1,0 +1,419 @@
+//! Thème visuel : fond noir, lueurs colorées douces, une seule couleur d'accent,
+//! bordures fines et texte blanc / gris. Quatre ambiances : Horizon (par défaut),
+//! Aurore, Crépuscule et Abysse.
+//!
+//! egui ne sait pas flouter : les lueurs sont des maillages elliptiques dont la
+//! transparence décroît en douceur du centre vers le bord.
+
+use std::f32::consts::TAU;
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Pos2, Rect, Response, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle, Ui,
+    Vec2,
+};
+use tf_core::Theme;
+
+/// Police des titres et boutons (Segoe UI Semibold).
+pub fn title_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("titre".into()))
+}
+
+/// Une lueur : position en fraction de la zone, taille en pixels (pour une hauteur de 620 px).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Glow {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub color: Color32,
+}
+
+fn g(x: f32, y: f32, w: f32, h: f32, (r, gr, b): (u8, u8, u8), a: f32) -> Glow {
+    Glow { x, y, w, h, color: Color32::from_rgba_unmultiplied(r, gr, b, (a * 255.0) as u8) }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Palette {
+    pub theme: Theme,
+    pub bg: Color32,
+    pub surface: Color32,
+    pub field: Color32,
+    pub line: Color32,
+    pub line_strong: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    /// Texte posé sur l'accent
+    pub on_accent: Color32,
+    pub danger: Color32,
+    pub warn: Color32,
+}
+
+impl Palette {
+    pub fn of(theme: Theme) -> Palette {
+        let accent = match theme {
+            Theme::Horizon => Color32::from_rgb(103, 232, 249),
+            Theme::Aurore => Color32::from_rgb(94, 234, 212),
+            Theme::Crepuscule => Color32::from_rgb(253, 186, 116),
+            Theme::Abysse => Color32::from_rgb(96, 165, 250),
+        };
+        Palette {
+            theme,
+            bg: Color32::BLACK,
+            surface: Color32::from_rgb(12, 12, 14),
+            field: Color32::from_rgb(14, 14, 17),
+            line: Color32::from_white_alpha(24),
+            line_strong: Color32::from_white_alpha(42),
+            text: Color32::from_rgb(244, 244, 245),
+            muted: Color32::from_rgb(161, 161, 170),
+            accent,
+            on_accent: Color32::from_rgb(9, 9, 11),
+            danger: Color32::from_rgb(248, 113, 113),
+            warn: Color32::from_rgb(252, 211, 77),
+        }
+    }
+
+    /// Lueurs de l'écran de connexion (`login`) ou de l'écran principal.
+    pub fn glows(&self, login: bool) -> Vec<Glow> {
+        const CYAN: (u8, u8, u8) = (34, 211, 238);
+        const TEAL: (u8, u8, u8) = (20, 184, 166);
+        const BLUE: (u8, u8, u8) = (59, 130, 246);
+        const ORANGE: (u8, u8, u8) = (249, 115, 22);
+        const PURPLE: (u8, u8, u8) = (168, 85, 247);
+        const DEEP: (u8, u8, u8) = (37, 99, 235);
+        match (self.theme, login) {
+            (Theme::Horizon, true) => vec![g(0.5, 1.0, 900.0, 240.0, CYAN, 0.55)],
+            (Theme::Horizon, false) => vec![g(0.5, 1.0, 1300.0, 200.0, CYAN, 0.30)],
+            (Theme::Aurore, true) => vec![g(0.18, 0.08, 420.0, 420.0, TEAL, 0.45), g(0.86, 0.22, 380.0, 380.0, BLUE, 0.40)],
+            (Theme::Aurore, false) => vec![g(0.12, 0.0, 520.0, 400.0, TEAL, 0.24), g(0.92, 0.04, 480.0, 400.0, BLUE, 0.22)],
+            (Theme::Crepuscule, true) => vec![g(0.0, 0.0, 480.0, 480.0, ORANGE, 0.42), g(1.0, 1.0, 480.0, 480.0, PURPLE, 0.45)],
+            (Theme::Crepuscule, false) => vec![g(0.0, 0.0, 520.0, 460.0, ORANGE, 0.20), g(1.0, 1.0, 620.0, 500.0, PURPLE, 0.24)],
+            (Theme::Abysse, true) => vec![g(0.5, -0.08, 900.0, 620.0, DEEP, 0.38)],
+            (Theme::Abysse, false) => vec![g(0.5, -0.14, 1300.0, 620.0, DEEP, 0.22)],
+        }
+    }
+}
+
+/// Nom affiché d'un thème.
+pub fn theme_name(t: Theme) -> &'static str {
+    match t {
+        Theme::Horizon => "Horizon",
+        Theme::Aurore => "Aurore",
+        Theme::Crepuscule => "Crépuscule",
+        Theme::Abysse => "Abysse",
+    }
+}
+
+pub const THEMES: [Theme; 4] = [Theme::Horizon, Theme::Aurore, Theme::Crepuscule, Theme::Abysse];
+
+// ------------------------------------------------------------------ Polices et style
+
+/// Charge les polices Windows (si présentes) : Segoe UI pour le texte, Segoe UI Semibold pour les titres.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let dir = std::env::var_os("WINDIR").map(|w| std::path::PathBuf::from(w).join("Fonts")).unwrap_or_default();
+    let load = |f: &str| std::fs::read(dir.join(f)).ok();
+
+    let mut title = vec![];
+    if let Some(b) = load("seguisb.ttf") {
+        fonts.font_data.insert("segoe-semibold".into(), Arc::new(egui::FontData::from_owned(b)));
+        title.push("segoe-semibold".to_string());
+    }
+    // Symboles (✔ ⚠ ⬇ …) en une seule couleur, avant les émojis colorés d'egui
+    if let Some(b) = load("seguisym.ttf") {
+        fonts.font_data.insert("symboles".into(), Arc::new(egui::FontData::from_owned(b)));
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "symboles".into());
+        title.push("symboles".to_string());
+    }
+    if let Some(b) = load("segoeui.ttf") {
+        fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(b)));
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
+    }
+    title.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(FontFamily::Name("titre".into()), title);
+    ctx.set_fonts(fonts);
+}
+
+pub fn apply_style(ctx: &egui::Context, p: &Palette) {
+    ctx.set_theme(egui::Theme::Dark);
+    let p = *p;
+    ctx.style_mut_of(egui::Theme::Dark, move |s| {
+        use TextStyle::*;
+        s.text_styles = [
+            (Heading, title_font(22.0)),
+            (Body, FontId::proportional(14.5)),
+            (Button, title_font(14.0)),
+            (Small, FontId::proportional(12.5)),
+            (Monospace, FontId::monospace(13.5)),
+        ]
+        .into();
+        s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.spacing.button_padding = vec2(12.0, 6.0);
+        s.spacing.interact_size.y = 30.0;
+        s.spacing.window_margin = egui::Margin::same(20);
+
+        let v = &mut s.visuals;
+        *v = egui::Visuals::dark();
+        v.override_text_color = Some(p.text);
+        v.weak_text_color = Some(p.muted);
+        v.panel_fill = Color32::TRANSPARENT;
+        v.window_fill = p.surface;
+        v.window_stroke = Stroke::new(1.0, p.line_strong);
+        v.window_corner_radius = CornerRadius::same(16);
+        v.window_shadow = Shadow { offset: [0, 12], blur: 48, spread: 0, color: Color32::from_black_alpha(200) };
+        v.popup_shadow = Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(160) };
+        v.menu_corner_radius = CornerRadius::same(10);
+        v.extreme_bg_color = p.field;
+        v.text_edit_bg_color = Some(p.field);
+        v.faint_bg_color = p.surface;
+        v.hyperlink_color = p.accent;
+        v.warn_fg_color = p.warn;
+        v.error_fg_color = p.danger;
+        v.selection.bg_fill = with_alpha(p.accent, 70);
+        v.selection.stroke = Stroke::new(1.0, with_alpha(p.accent, 200));
+        v.text_cursor.stroke = Stroke::new(2.0, p.accent);
+
+        let w = &mut v.widgets;
+        let r = CornerRadius::same(10);
+        w.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
+        w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+        w.noninteractive.corner_radius = r;
+        for (st, fill, stroke) in [
+            (&mut w.inactive, Color32::from_white_alpha(8), p.line),
+            (&mut w.hovered, Color32::from_white_alpha(16), p.line_strong),
+            (&mut w.active, Color32::from_white_alpha(22), with_alpha(p.accent, 160)),
+            (&mut w.open, Color32::from_white_alpha(16), p.line_strong),
+        ] {
+            st.bg_fill = fill;
+            st.weak_bg_fill = fill;
+            st.bg_stroke = Stroke::new(1.0, stroke);
+            st.fg_stroke = Stroke::new(1.5, p.text);
+            st.corner_radius = r;
+            st.expansion = 0.0;
+        }
+    });
+}
+
+// ------------------------------------------------------------------ Couleurs
+
+pub fn with_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Mélange de deux couleurs opaques (t = part de `b`).
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+// ------------------------------------------------------------------ Lueurs
+
+/// Lueur elliptique : `color` au centre, transparente au bord, décroissance en cloche.
+pub fn glow(center: Pos2, radius: Vec2, color: Color32) -> Shape {
+    const RINGS: usize = 10;
+    const SEG: u32 = 64;
+    let k = |f: f32| {
+        let e = (-3.0_f32).exp();
+        (((-3.0 * f * f).exp()) - e) / (1.0 - e)
+    };
+    let scale = |c: Color32, t: f32| {
+        let a = c.to_array();
+        let m = |x: u8| (x as f32 * t).round() as u8;
+        Color32::from_rgba_premultiplied(m(a[0]), m(a[1]), m(a[2]), m(a[3]))
+    };
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, color);
+    for ring in 1..=RINGS {
+        let f = ring as f32 / RINGS as f32;
+        let col = scale(color, k(f));
+        for s in 0..SEG {
+            let a = TAU * s as f32 / SEG as f32;
+            mesh.colored_vertex(center + vec2(a.cos() * radius.x, a.sin() * radius.y) * f, col);
+        }
+    }
+    for s in 0..SEG {
+        mesh.add_triangle(0, 1 + s, 1 + (s + 1) % SEG);
+    }
+    for ring in 1..RINGS as u32 {
+        let base = 1 + (ring - 1) * SEG;
+        let next = base + SEG;
+        for s in 0..SEG {
+            let (a, b) = (base + s, base + (s + 1) % SEG);
+            let (c, d) = (next + s, next + (s + 1) % SEG);
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
+        }
+    }
+    Shape::mesh(mesh)
+}
+
+/// Fond de la fenêtre : noir et lueurs du thème.
+pub fn paint_background(ui: &Ui, p: &Palette, login: bool) {
+    let rect = ui.max_rect();
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, p.bg);
+    let scale = rect.height() / 620.0;
+    // L'écran principal est couvert de cartes : ses lueurs sont un peu renforcées.
+    let boost = if login { 1.0 } else { 1.4 };
+    for gl in p.glows(login) {
+        let c = pos2(rect.left() + rect.width() * gl.x, rect.top() + rect.height() * gl.y);
+        let [r, gr, b, a] = gl.color.to_srgba_unmultiplied();
+        let color = Color32::from_rgba_unmultiplied(r, gr, b, (a as f32 * boost).min(255.0) as u8);
+        // Un peu plus large que la maquette : le flou CSS étalait la lumière.
+        painter.add(glow(c, vec2(gl.w, gl.h) * 0.58 * scale, color));
+    }
+}
+
+// ------------------------------------------------------------------ Composants
+
+/// Carte : fond à peine éclairci, bordure fine (couleur d'accent si `highlight`).
+pub fn card<R>(ui: &mut Ui, p: &Palette, highlight: bool, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(16, 14))
+        .corner_radius(12)
+        .fill(Color32::from_white_alpha(6))
+        .stroke(Stroke::new(1.0, if highlight { with_alpha(p.accent, 120) } else { p.line }))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+}
+
+/// Bouton principal : couleur d'accent pleine, texte sombre, légère lueur au survol.
+pub fn primary_button(ui: &mut Ui, p: &Palette, text: &str, enabled: bool, width: Option<f32>) -> Response {
+    // Couleur « à remplir » : la vraie couleur (active ou désactivée) est donnée au dessin
+    let galley = ui.painter().layout_no_wrap(text.to_string(), title_font(14.5), Color32::PLACEHOLDER);
+    let size = vec2(width.unwrap_or(galley.size().x + 32.0), 38.0);
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let (fill, color) = if !enabled {
+            (Color32::from_white_alpha(18), p.muted)
+        } else if resp.hovered() {
+            painter.add(Shadow { offset: [0, 0], blur: 22, spread: 0, color: with_alpha(p.accent, 90) }.as_shape(rect, 10.0));
+            (mix(p.accent, Color32::WHITE, 0.15), p.on_accent)
+        } else {
+            (p.accent, p.on_accent)
+        };
+        painter.rect_filled(rect, 10.0, fill);
+        painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+    }
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Bouton secondaire : transparent, bordure fine, texte de la couleur donnée.
+pub fn ghost_button(ui: &mut Ui, p: &Palette, text: &str, color: Color32) -> Response {
+    ghost_button_sized(ui, p, text, color, None)
+}
+
+/// Bouton secondaire de largeur imposée.
+pub fn ghost_button_sized(ui: &mut Ui, p: &Palette, text: &str, color: Color32, width: Option<f32>) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), title_font(13.5), color);
+    let size = vec2(width.unwrap_or(galley.size().x + 26.0), 34.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let hovered = resp.hovered();
+        if hovered {
+            painter.rect_filled(rect, 9.0, Color32::from_white_alpha(12));
+        }
+        painter.rect_stroke(rect, 9.0, Stroke::new(1.0, if hovered { with_alpha(p.text, 70) } else { p.line_strong }), StrokeKind::Inside);
+        painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Petite étiquette avec un point coloré (non cliquable).
+pub fn tag(ui: &mut Ui, p: &Palette, text: &str, dot: Color32) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.5), p.muted);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(30.0, 10.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_stroke(rect, rect.height() / 2.0, Stroke::new(1.0, p.line), StrokeKind::Inside);
+    let c = pos2(rect.left() + 12.0, rect.center().y);
+    painter.circle_filled(c, 6.0, with_alpha(dot, 40));
+    painter.circle_filled(c, 3.0, dot);
+    painter.galley(pos2(rect.left() + 21.0, rect.center().y - galley.size().y / 2.0), galley, p.muted);
+    resp
+}
+
+/// Titre de section en petites capitales grises espacées.
+pub fn section(ui: &mut Ui, p: &Palette, text: &str) {
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new(text.to_uppercase()).font(title_font(11.5)).color(p.muted).extra_letter_spacing(1.1));
+}
+
+/// Barre de progression fine, couleur d'accent, avec une lueur quand elle avance.
+pub fn progress(ui: &mut Ui, p: &Palette, frac: f32, active: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+    let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
+    let painter = ui.painter();
+    painter.rect_filled(bar, 2.0, Color32::from_white_alpha(20));
+    let frac = frac.clamp(0.0, 1.0);
+    if frac > 0.0 {
+        let fill = Rect::from_min_size(bar.min, vec2((bar.width() * frac).max(4.0), bar.height()));
+        if active {
+            painter.add(Shadow { offset: [0, 0], blur: 12, spread: 0, color: with_alpha(p.accent, 130) }.as_shape(fill, 2.0));
+        }
+        painter.rect_filled(fill, 2.0, p.accent);
+    }
+}
+
+/// Point d'état : accent lumineux si en ligne, cercle gris sinon.
+pub fn status_dot(painter: &egui::Painter, p: &Palette, center: Pos2, online: bool) {
+    if online {
+        painter.add(glow(center, vec2(9.0, 9.0), with_alpha(p.accent, 110)));
+        painter.circle_filled(center, 4.0, p.accent);
+    } else {
+        painter.circle_stroke(center, 3.5, Stroke::new(1.0, p.muted));
+    }
+}
+
+/// Pastille ronde avec l'initiale.
+pub fn avatar(ui: &mut Ui, p: &Palette, name: &str, size: f32, online: Option<bool>) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), size / 2.0, Color32::from_white_alpha(10));
+    painter.circle_stroke(rect.center(), size / 2.0 - 0.5, Stroke::new(1.0, p.line_strong));
+    let initial = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+    painter.text(rect.center(), Align2::CENTER_CENTER, initial, title_font(size * 0.42), p.text);
+    if let Some(on) = online {
+        let dot = rect.right_bottom() - vec2(size * 0.12, size * 0.12);
+        painter.circle_filled(dot, 5.5, p.bg);
+        status_dot(painter, p, dot, on);
+    }
+    resp
+}
+
+/// Logo : carré arrondi à bordure fine, flèche couleur d'accent.
+pub fn logo(ui: &mut Ui, p: &Palette, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, size * 0.27, Color32::from_white_alpha(8));
+    painter.rect_stroke(rect, size * 0.27, Stroke::new(1.0, p.line_strong), StrokeKind::Inside);
+    let s = Stroke::new((size * 0.045).max(1.6), p.accent);
+    // Flèche → dessinée dans un carré de 24 unités centré (comme l'icône de la maquette)
+    let k = size * 0.46 / 24.0;
+    let o = rect.center() - vec2(11.5, 12.0) * k;
+    let at = |x: f32, y: f32| o + vec2(x, y) * k;
+    painter.line_segment([at(4.0, 12.0), at(18.0, 12.0)], s);
+    painter.line_segment([at(13.0, 6.0), at(19.0, 12.0)], s);
+    painter.line_segment([at(19.0, 12.0), at(13.0, 18.0)], s);
+}
+
+/// Nom de l'application.
+pub fn brand(ui: &mut Ui, p: &Palette, size: f32) {
+    ui.label(egui::RichText::new("Transfert Fichier").font(title_font(size)).color(p.text));
+}
+
+/// Champ de saisie aux couleurs du thème.
+pub fn field<'t>(text: &'t mut String, hint: &str, p: &Palette) -> egui::TextEdit<'t> {
+    egui::TextEdit::singleline(text)
+        .hint_text(egui::RichText::new(hint).color(with_alpha(p.muted, 170)))
+        .margin(egui::Margin::symmetric(12, 10))
+        .font(FontId::proportional(14.5))
+}

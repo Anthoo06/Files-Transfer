@@ -1,0 +1,274 @@
+//! Fichiers locaux : paramètres, compte (clé d'identité chiffrée), session
+//! mémorisée (protégée par Windows), amis et transferts en attente.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Result};
+use proto::link::PeerAddr;
+use serde::{Deserialize, Serialize};
+
+/// Ambiance de l'interface : fond noir et lueurs colorées.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Theme {
+    /// Ligne de lumière cyan en bas (par défaut). Les anciens thèmes y sont ramenés.
+    #[default]
+    #[serde(alias = "System", alias = "Dark", alias = "Light")]
+    Horizon,
+    /// Deux lueurs turquoise et bleue en haut
+    Aurore,
+    /// Diagonale orange vers violet
+    Crepuscule,
+    /// Large lueur bleue venue du haut
+    Abysse,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// Demander où enregistrer à chaque fichier reçu
+    pub ask_each_time: bool,
+    /// Dossier de réception par défaut
+    pub download_dir: PathBuf,
+    /// Durée de validité des liens d'ami (heures)
+    pub invite_hours: u32,
+    /// Ouvrir le dossier quand un fichier est reçu
+    pub open_when_done: bool,
+    pub theme: Theme,
+    /// Réseau local uniquement (tests) : ni relais ni annuaire
+    pub local_only: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let dl = directories::UserDirs::new()
+            .and_then(|d| d.download_dir().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Transfert Fichier");
+        Settings { ask_each_time: false, download_dir: dl, invite_hours: 72, open_when_done: false, theme: Theme::Horizon, local_only: false }
+    }
+}
+
+pub fn default_config_dir() -> PathBuf {
+    directories::ProjectDirs::from("", "", "TransfertFichier")
+        .map(|d| d.config_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("config-transfert"))
+}
+
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    // Écrit à côté, force l'écriture sur le disque, puis remplace : une coupure de
+    // courant laisse l'ancienne ou la nouvelle version, jamais un fichier à moitié écrit.
+    let tmp = path.with_extension("tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            // Fichier abîmé : mis de côté (jamais écrasé) pour pouvoir le récupérer
+            let mut backup = path.as_os_str().to_owned();
+            backup.push(format!(".abime-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)));
+            let _ = std::fs::rename(path, PathBuf::from(backup));
+            None
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(dir: &Path) -> Settings {
+        load_json(&dir.join("parametres.json")).unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        write_atomic(&dir.join("parametres.json"), &serde_json::to_vec_pretty(self)?)
+    }
+}
+
+// ------------------------------------------------------------------ Compte
+
+/// Le compte de ce PC : la clé d'identité n'est lisible qu'avec le mot de passe.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Account {
+    pub name: String,
+    /// Sel Argon2 (hex)
+    pub salt: String,
+    /// Clé secrète de l'appareil chiffrée avec le mot de passe (hex)
+    pub identity: String,
+}
+
+impl Account {
+    pub fn load(dir: &Path) -> Option<Account> {
+        load_json(&dir.join("compte.json"))
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        write_atomic(&dir.join("compte.json"), &serde_json::to_vec_pretty(self)?)
+    }
+}
+
+// ------------------------------------------------------------------ Session mémorisée
+
+#[derive(Serialize, Deserialize)]
+pub struct SavedSession {
+    pub name: String,
+    /// Clé secrète de l'appareil (hex), protégée par Windows sur le disque
+    pub secret: String,
+    /// Fin de validité (secondes depuis 1970)
+    pub expires: u64,
+}
+
+pub fn save_session(dir: &Path, s: &SavedSession) -> Result<()> {
+    let plain = serde_json::to_vec(s)?;
+    write_atomic(&dir.join("session.dat"), &protect(&plain)?)
+}
+
+pub fn load_session(dir: &Path) -> Option<SavedSession> {
+    let b = std::fs::read(dir.join("session.dat")).ok()?;
+    serde_json::from_slice(&unprotect(&b).ok()?).ok()
+}
+
+pub fn clear_session(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join("session.dat"));
+}
+
+/// Chiffre avec DPAPI : seul ce compte Windows sur ce PC peut relire le fichier.
+#[cfg(windows)]
+fn protect(data: &[u8]) -> Result<Vec<u8>> {
+    dpapi(data, true)
+}
+#[cfg(windows)]
+fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
+    dpapi(data, false)
+}
+
+#[cfg(windows)]
+fn dpapi(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+    // SAFETY : pointeurs valides pendant l'appel ; la sortie allouée par Windows est copiée puis libérée.
+    unsafe {
+        let ok = if encrypt {
+            CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        } else {
+            CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+        };
+        if ok == 0 || output.pbData.is_null() {
+            return Err(anyhow!("protection Windows indisponible"));
+        }
+        let v = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData as HLOCAL);
+        Ok(v)
+    }
+}
+
+#[cfg(not(windows))]
+fn protect(_: &[u8]) -> Result<Vec<u8>> {
+    Err(anyhow!("« Rester connecté » n'est disponible que sous Windows"))
+}
+#[cfg(not(windows))]
+fn unprotect(_: &[u8]) -> Result<Vec<u8>> {
+    Err(anyhow!("non disponible"))
+}
+
+// ------------------------------------------------------------------ Amis et transferts en attente
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Friend {
+    /// Clé publique de son appareil (hex)
+    pub id: String,
+    pub name: String,
+    /// Numéro de sécurité comparé de vive voix
+    pub verified: bool,
+    /// Dernières adresses connues
+    #[serde(default)]
+    pub addr: PeerAddr,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RequestIn {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub addr: PeerAddr,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RequestOut {
+    pub id: String,
+    pub name: String,
+    pub token: String,
+    pub addr: PeerAddr,
+    /// La demande est arrivée chez l'ami (en attente de sa réponse)
+    #[serde(default)]
+    pub delivered: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Invite {
+    pub token: String,
+    pub expires: u64,
+}
+
+/// Envoi pas encore terminé : repris au prochain démarrage.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SavedOut {
+    pub id: u64,
+    pub to: String,
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+    /// Date de modification du fichier au moment de l'envoi (détecte une modification)
+    pub mtime: u64,
+}
+
+/// Réception acceptée pas encore terminée : reprise au bon endroit.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SavedIn {
+    pub id: u64,
+    pub from: String,
+    pub name: String,
+    pub size: u64,
+    pub dest: PathBuf,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct State {
+    pub friends: Vec<Friend>,
+    pub requests_in: Vec<RequestIn>,
+    pub requests_out: Vec<RequestOut>,
+    pub invites: Vec<Invite>,
+    /// Appareils dont on a refusé ou retiré l'amitié
+    pub blocked: Vec<String>,
+    pub outs: Vec<SavedOut>,
+    pub ins: Vec<SavedIn>,
+    /// Dernier port réseau utilisé (réutilisé au démarrage suivant)
+    pub port: u16,
+}
+
+impl State {
+    pub fn load(dir: &Path) -> State {
+        load_json(&dir.join("etat.json")).unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        write_atomic(&dir.join("etat.json"), &serde_json::to_vec_pretty(self)?)
+    }
+}

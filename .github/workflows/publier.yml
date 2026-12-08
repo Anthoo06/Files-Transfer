@@ -1,0 +1,45 @@
+# Publie une nouvelle version : il suffit de pousser une étiquette « v1.2.3 ».
+# GitHub compile l'application, lance les tests, puis crée la « release » avec
+# transfert-fichier.exe. Les applications déjà installées la proposent alors
+# automatiquement à leurs utilisateurs.
+
+name: Publier une version
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Vérifier que l'étiquette correspond à la version du code
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          if ($version -ne $tag) {
+            Write-Error "L'étiquette v$tag ne correspond pas à la version $version de Cargo.toml"
+            exit 1
+          }
+
+      - name: Tests
+        run: cargo test --workspace --lib
+
+      - name: Compiler
+        run: cargo build --release -p tf-app
+
+      - name: Publier la version
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/transfert-fichier.exe
+          generate_release_notes: true
