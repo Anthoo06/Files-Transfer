@@ -14,7 +14,7 @@
   <Identity Name="{{NOM}}" Publisher="{{EDITEUR}}" Version="{{VERSION}}" ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>Transfert Fichier</DisplayName>
+    <DisplayName>SendDirect – PC to PC Transfer</DisplayName>
     <PublisherDisplayName>{{EDITEUR_AFFICHE}}</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -30,8 +30,8 @@
   <Applications>
     <Application Id="TransfertFichier" Executable="transfert-fichier.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="Transfert Fichier"
-        Description="Envoyez des fichiers et des dossiers directement à vos amis, chiffrés de bout en bout."
+        DisplayName="SendDirect – PC to PC Transfer"
+        Description="Send files and folders straight to your friends, end-to-end encrypted."
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
