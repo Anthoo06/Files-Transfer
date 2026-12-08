@@ -113,9 +113,17 @@ fn main() -> eframe::Result {
     let script = Arc::new(Mutex::new(Script::default()));
     let s2 = script.clone();
     let root2 = root.clone();
+    // TF_DEMO_TAILLE=1440x810 : captures plus grandes (fiche du Microsoft Store)
+    let mut options = tf_app::native_options();
+    if let Some((w, h)) = std::env::var("TF_DEMO_TAILLE").ok().and_then(|t| {
+        let (w, h) = t.split_once('x')?;
+        Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+    }) {
+        options.viewport = options.viewport.with_inner_size([w, h]);
+    }
     eframe::run_native(
         "Transfert Fichier (démo)",
-        tf_app::native_options(),
+        options,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             let alice = client(&root2, "alice", Arc::new(move || ctx.request_repaint()));
