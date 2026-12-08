@@ -34,6 +34,10 @@ pub fn run() -> eframe::Result {
         lock = single_instance(&config_dir);
     }
     let Some(_lock) = lock else {
+        // Déjà ouverte (même réduite ou cachée derrière) : on la montre
+        if notify::focus_other_instance() {
+            return Ok(());
+        }
         rfd::MessageDialog::new()
             .set_title("Transfert Fichier")
             .set_description("Transfert Fichier est déjà ouvert. Retrouvez-le dans la barre des tâches.")
@@ -1326,7 +1330,6 @@ impl App {
 }
 
 impl App {
-    /// Le cœur réseau s'est arrêté sur une erreur grave : on le dit clairement et on propose de redémarrer.
     /// Fermeture demandée pendant un transfert : fermer quand même, réduire ou rester.
     fn close_window(&mut self, ctx: &egui::Context, v: &View) {
         if !self.confirm_close {
@@ -1373,6 +1376,7 @@ impl App {
             });
     }
 
+    /// Le cœur réseau s'est arrêté sur une erreur grave : on le dit clairement et on propose de redémarrer.
     fn fatal_window(&mut self, ctx: &egui::Context, why: &str) {
         let p = self.p;
         egui::Area::new(egui::Id::unique("voile-erreur")).fixed_pos(pos2(0.0, 0.0)).order(egui::Order::Foreground).show(ctx, |ui| {

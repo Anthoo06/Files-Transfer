@@ -1009,7 +1009,8 @@ impl Actor {
             }
         };
         match (kind, d) {
-            (AuthKind::Login { remember }, Derived::Opened(name, secret)) => self.open_session(name, secret, Some(remember)),
+            // (Deux connexions lancées coup sur coup : la seconde est ignorée)
+            (AuthKind::Login { remember }, Derived::Opened(name, secret)) if self.me.is_none() => self.open_session(name, secret, Some(remember)),
             (AuthKind::Register { remember }, Derived::Saved(acc, name, secret)) => {
                 if self.account.is_some() {
                     self.model(|m| m.auth_error = Some("Un compte existe déjà sur ce PC".into()));
@@ -1108,10 +1109,12 @@ impl Actor {
             self.sync_pause_view(o.id);
         }
         for i in std::mem::take(&mut self.state.ins) {
-            let Ok(from) = parse_id(&i.from) else { continue };
-            if !self.is_friend(&from) {
+            let from = parse_id(&i.from).ok().filter(|f| self.is_friend(f));
+            let Some(from) = from else {
+                // Plus ami : la réception ne reprendra jamais, son fichier temporaire part
+                files::remove_part(&files::part_path(&i.dest));
                 continue;
-            }
+            };
             let peer = self.friend_label(&from);
             let pause = Pause { me: i.paused, peer: false };
             let (status, text) = if pause.me { (Status::Paused, "En pause".to_string()) } else { (Status::Interrupted, format!("Reprendra quand {peer} sera en ligne")) };
@@ -1861,6 +1864,12 @@ impl Actor {
                 } else if self.is_friend(&peer) {
                     let n = self.peer_name(&peer);
                     self.state.friends.retain(|f| f.id != h);
+                    // Ses transferts ne pourront jamais finir : arrêtés (et fichiers temporaires supprimés)
+                    let ids: Vec<TransferId> =
+                        self.outs.iter().filter(|(_, t)| t.to == peer).map(|(k, _)| *k).chain(self.ins.iter().filter(|(_, t)| t.from == peer).map(|(k, _)| *k)).collect();
+                    for t in ids {
+                        self.cancel(t, false);
+                    }
                     self.notice(format!("{n} vous a retiré de ses amis"), true);
                 }
                 self.save_state();
@@ -2397,6 +2406,17 @@ impl Actor {
                 }
             }
             Ok(RecvEnd::Cancelled) => self.discard_in(id),
+            // Disque plein : on garde ce qui est reçu et on met en pause ; il suffira de
+            // libérer de la place puis de cliquer « Reprendre »
+            Err(e) if files::is_disk_full(&e) => {
+                if let Some(t) = self.ins.get_mut(&id) {
+                    t.pause.me = true;
+                    t.status = Status::Paused;
+                }
+                self.send_to(&peer, Msg::Pause { id, paused: true });
+                self.notice(format!("Disque plein : réception depuis {label} mise en pause. Libérez de la place puis cliquez sur Reprendre."), true);
+                self.set_status(id, Status::Paused, "Disque plein : libérez de la place puis cliquez sur Reprendre");
+            }
             Err(e) => {
                 if let Some(t) = self.ins.get_mut(&id) {
                     t.status = Status::Failed;

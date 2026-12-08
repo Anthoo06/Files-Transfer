@@ -803,6 +803,14 @@ fn set_attrs(p: &Path, a: u32) {
     let _ = (p, a);
 }
 
+/// Erreur « disque plein » (ce qui est déjà reçu vaut la peine d'être gardé).
+pub fn is_disk_full(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|io| {
+        // ERROR_HANDLE_DISK_FULL (39), ERROR_DISK_FULL (112), ENOSPC (28 hors Windows)
+        io.kind() == std::io::ErrorKind::StorageFull || matches!(io.raw_os_error(), Some(39 | 112)) || (cfg!(not(windows)) && io.raw_os_error() == Some(28))
+    })
+}
+
 /// Espace libre sur le disque qui contient `dir` (None si inconnu).
 pub fn free_space(dir: &Path) -> Option<u64> {
     #[cfg(windows)]
@@ -871,6 +879,16 @@ mod tests {
         assert_eq!(sanitize_name("COM¹.txt"), "_COM¹.txt");
         assert!(is_risky("Setup.EXE") && is_risky("x.ps1") && !is_risky("photo.jpg"));
         assert_eq!(truncate_bytes("ééé", 3), "é");
+    }
+
+    #[test]
+    fn disque_plein_reconnu() {
+        let full: anyhow::Error = std::io::Error::from_raw_os_error(112).into();
+        assert!(is_disk_full(&full));
+        assert!(is_disk_full(&full.context("écriture")));
+        let other: anyhow::Error = std::io::Error::from_raw_os_error(5).into();
+        assert!(!is_disk_full(&other));
+        assert!(!is_disk_full(&anyhow!("vérification échouée")));
     }
 
     #[test]

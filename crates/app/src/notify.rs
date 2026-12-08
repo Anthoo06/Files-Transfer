@@ -139,6 +139,18 @@ pub fn keep_awake(on: bool) {
     let _ = on;
 }
 
+/// Une autre copie de l'application est déjà ouverte : sa fenêtre est remise au
+/// premier plan. `false` si elle n'a pas été trouvée.
+pub fn focus_other_instance() -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY : énumération des fenêtres, sans pointeur conservé.
+        unsafe { win::focus_window(false) }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 #[cfg(windows)]
 mod win {
     use std::collections::VecDeque;
@@ -299,10 +311,17 @@ mod win {
 
     /// Ramène la fenêtre principale au premier plan (même réduite).
     unsafe fn focus_app() {
-        unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> BOOL {
+        focus_window(true);
+    }
+
+    /// Fenêtre « Transfert Fichier » de ce programme (`own`) ou d'une autre copie déjà
+    /// ouverte : remise au premier plan. `true` si elle a été trouvée.
+    pub unsafe fn focus_window(own: bool) -> bool {
+        static FOUND: AtomicBool = AtomicBool::new(false);
+        unsafe extern "system" fn each(hwnd: HWND, own: LPARAM) -> BOOL {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != GetCurrentProcessId() || IsWindowVisible(hwnd) == 0 {
+            if (pid == GetCurrentProcessId()) != (own != 0) || IsWindowVisible(hwnd) == 0 {
                 return 1;
             }
             let mut buf = [0u16; 64];
@@ -314,9 +333,12 @@ mod win {
                 ShowWindow(hwnd, SW_RESTORE);
             }
             SetForegroundWindow(hwnd);
+            FOUND.store(true, Ordering::SeqCst);
             0
         }
-        EnumWindows(Some(each), 0);
+        FOUND.store(false, Ordering::SeqCst);
+        EnumWindows(Some(each), own as LPARAM);
+        FOUND.load(Ordering::SeqCst)
     }
 
     /// Icône Windows (`n`×`n`) dessinée à partir de [`super::icon_rgba`].
