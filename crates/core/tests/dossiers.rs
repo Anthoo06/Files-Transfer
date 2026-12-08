@@ -297,3 +297,42 @@ fn fichier_modifie_refuse() {
     shutdown(&[&alice, &bob]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Beaucoup de petits fichiers (cas courant : projet, photos) : le temps reste raisonnable.
+#[test]
+#[ignore]
+fn beaucoup_de_petits_fichiers() {
+    let root = temp_dir("petits");
+    let alice = client(&root, "alice");
+    let bob = client(&root, "bob");
+    register(&alice, "alice");
+    register(&bob, "bob");
+    befriend(&alice, "alice", &bob, "bob");
+    let src = root.join("Projet");
+    for d in 0..20 {
+        let dir = src.join(format!("dossier{d}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..250 {
+            std::fs::write(dir.join(format!("f{f}.txt")), format!("contenu {d} {f}").repeat(20)).unwrap();
+        }
+    }
+    // Première lecture de fichiers tout neufs : l'antivirus les analyse (lent), ce qui
+    // n'arrive pas à de vrais fichiers ; faite avant pour ne mesurer que l'application
+    for d in 0..20 {
+        for f in 0..250 {
+            let _ = std::fs::read(src.join(format!("dossier{d}")).join(format!("f{f}.txt"))).unwrap();
+        }
+    }
+    let t0 = std::time::Instant::now();
+    alice.send(Cmd::Send { to: "bob".into(), paths: vec![src.clone()] });
+    let id = accept_incoming(&bob);
+    println!("MESURE proposition reçue : {:.1} s", t0.elapsed().as_secs_f64());
+    wait(&bob, "écriture", 600, |m| m.transfers.iter().any(|t| t.id == id && t.status == Status::Transferring));
+    println!("MESURE début : {:.1} s", t0.elapsed().as_secs_f64());
+    wait(&bob, "tout reçu", 600, |m| m.transfers.iter().any(|t| t.id == id && (t.status == Status::Done || t.progress.load(Ordering::Relaxed) >= t.size)));
+    println!("MESURE données reçues : {:.1} s", t0.elapsed().as_secs_f64());
+    wait(&bob, "reçu", 600, |m| m.transfers.iter().any(|t| t.id == id && t.status == Status::Done));
+    println!("MESURE 5000 petits fichiers : {:.1} s", t0.elapsed().as_secs_f64());
+    shutdown(&[&alice, &bob]);
+    let _ = std::fs::remove_dir_all(&root);
+}

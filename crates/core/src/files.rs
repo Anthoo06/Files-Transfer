@@ -439,6 +439,35 @@ pub async fn send(conn: Connection, id: u64, src: Arc<Source>, offset: u64, prog
         }
         let start = pos;
         pos += e.size;
+        // Petit fichier : lu d'un coup (une seule opération sur le disque au lieu de cinq)
+        if e.size <= BLOCK as u64 {
+            if stop.any() {
+                return stopped(stream);
+            }
+            let (pth, entry) = (path.clone(), e.clone());
+            let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                use std::io::Read;
+                let mut f = std::fs::File::open(&pth).map_err(|err| anyhow!("impossible d'ouvrir « {} » : {err}", pth.display()))?;
+                check_unchanged(&pth, &f.metadata()?, &entry)?;
+                let mut data = Vec::with_capacity(entry.size as usize);
+                (&mut f).take(entry.size + 1).read_to_end(&mut data)?;
+                if data.len() as u64 != entry.size {
+                    bail!("« {} » a été modifié pendant l'envoi", pth.display());
+                }
+                check_unchanged(&pth, &f.metadata()?, &entry)?;
+                Ok(data)
+            })
+            .await??;
+            hasher.update(&data);
+            if start + e.size > offset {
+                let skip = offset.saturating_sub(start) as usize;
+                if !put(&mut stream, &data[skip..], &stop).await {
+                    return stopped(stream);
+                }
+                progress.store(start + e.size, Ordering::Relaxed);
+            }
+            continue;
+        }
         let mut f = open_source(path, e).await?;
         let mut done = 0u64;
         while done < e.size {
@@ -633,6 +662,22 @@ pub async fn receive(mut stream: RecvStream, t: Target, offset: u64, progress: A
         pos += e.size;
         // Déjà là (reprise) ou à écrire
         let have = offset.saturating_sub(start).min(e.size);
+        // Petit fichier pas encore commencé : reçu en entier, puis écrit d'un coup
+        if have == 0 && e.size <= BLOCK as u64 {
+            let n = e.size as usize;
+            let mut got = 0;
+            while got < n {
+                match read_some(&mut stream, &mut buf[got..n], &stop).await {
+                    Got::Data(k) => got += k,
+                    Got::End | Got::Broken | Got::Stopped => return ended(&mut stream, &stop),
+                }
+            }
+            hasher.update(&buf[..n]);
+            let (pth, data) = (p.clone(), buf[..n].to_vec());
+            tokio::task::spawn_blocking(move || std::fs::write(pth, data)).await??;
+            progress.store(start + e.size, Ordering::Relaxed);
+            continue;
+        }
         let mut f = tokio::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(p).await?;
         let len = f.metadata().await?.len();
         if len < have {
@@ -646,7 +691,7 @@ pub async fn receive(mut stream: RecvStream, t: Target, offset: u64, progress: A
             continue;
         }
         f.seek(SeekFrom::Start(have)).await?;
-        let mut w = tokio::io::BufWriter::with_capacity(1024 * 1024, f);
+        let mut w = tokio::io::BufWriter::with_capacity((e.size - have).clamp(4096, 1024 * 1024) as usize, f);
         let mut done = have;
         while done < e.size {
             let want = (e.size - done).min(BLOCK as u64) as usize;
@@ -664,7 +709,12 @@ pub async fn receive(mut stream: RecvStream, t: Target, offset: u64, progress: A
             }
         }
         w.flush().await?;
-        w.into_inner().sync_all().await?;
+        // Écriture forcée sur le disque pour les gros fichiers seulement : pour des
+        // milliers de petits fichiers elle prendrait des minutes, et la vérification
+        // finale (puis la reprise) protège de toute façon le contenu
+        if e.size >= 4 * 1024 * 1024 {
+            w.into_inner().sync_all().await?;
+        }
     }
     // Empreinte calculée par l'expéditeur sur ses fichiers d'origine
     let mut theirs = [0u8; 32];
@@ -689,12 +739,20 @@ pub async fn receive(mut stream: RecvStream, t: Target, offset: u64, progress: A
 
 /// Dates et marque « venu d'Internet », renommage final, puis attributs.
 fn finish(m: &Manifest, locals: &[PathBuf], part: &Path, dest: PathBuf, overwrite: bool) -> Result<PathBuf> {
-    for (e, p) in m.entries.iter().zip(locals) {
-        if !e.dir {
-            mark_of_the_web(p);
-            set_mtime(p, e.mtime_ns, false);
+    // Fichier par fichier, réparti sur plusieurs cœurs (un dossier peut en compter des milliers)
+    let work: Vec<(&Entry, &PathBuf)> = m.entries.iter().zip(locals).filter(|(e, _)| !e.dir).collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let chunk = work.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for part in work.chunks(chunk) {
+            s.spawn(move || {
+                for (e, p) in part {
+                    mark_of_the_web(p);
+                    set_mtime(p, e.mtime_ns, false);
+                }
+            });
         }
-    }
+    });
     // Les dossiers en dernier, du plus profond au moins profond : écrire dedans change leur date
     for (e, p) in m.entries.iter().zip(locals).rev() {
         if e.dir {
