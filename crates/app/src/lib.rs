@@ -1209,9 +1209,13 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(500.0)
+            // (Assez large pour les sept miniatures d'ambiance par rangée)
+            .default_width(600.0)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                // Plus haut que la fenêtre (petit écran) : on fait défiler plutôt que de couper
+                let max_h = (ctx.content_rect().height() - 110.0).max(200.0);
+                egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                 theme::section(ui, &p, "Réception");
                 egui::Grid::new("params").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
                     ui.label(RichText::new("Dossier de réception").color(p.muted));
@@ -1244,17 +1248,11 @@ impl App {
                     ui.label(RichText::new("Liens d'ami").color(p.muted));
                     ui.add(egui::DragValue::new(&mut draft.invite_hours).range(1..=720).suffix(" h de validité"));
                     ui.end_row();
-
-                    ui.label(RichText::new("Ambiance").color(p.muted));
-                    let mut i = theme::THEMES.iter().position(|t| *t == draft.theme).unwrap_or(0);
-                    ui.scope(|ui| {
-                        ui.set_width(330.0);
-                        let names: Vec<&str> = theme::THEMES.iter().map(|t| theme::theme_name(*t)).collect();
-                        segmented(ui, &p, &names, &mut i);
-                    });
-                    draft.theme = theme::THEMES[i];
-                    ui.end_row();
                 });
+                ui.add_space(6.0);
+                theme::section(ui, &p, "Ambiance");
+                // Aperçus miniatures : un clic l'applique tout de suite (enregistré avec « Enregistrer »)
+                theme_picker(ui, &p, &mut draft.theme);
                 ui.add_space(4.0);
                 let changed = *draft != v.settings;
                 if theme::primary_button(ui, &p, "Enregistrer", changed, None).clicked() {
@@ -1322,6 +1320,7 @@ impl App {
                         open_path(&reports);
                     }
                 }
+                });
             });
         if save {
             if let Some(mut d) = self.draft.clone() {
@@ -1591,26 +1590,41 @@ fn centered(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut eg
     add(&mut child);
 }
 
-/// Sélecteur à onglets : piste sombre, onglet actif couleur d'accent.
-fn segmented(ui: &mut egui::Ui, p: &Palette, labels: &[&str], current: &mut usize) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-    ui.painter().rect_filled(rect, 10.0, p.field);
-    ui.painter().rect_stroke(rect, 10.0, Stroke::new(1.0, p.line), StrokeKind::Inside);
-    let w = rect.width() / labels.len() as f32;
-    for (i, label) in labels.iter().enumerate() {
-        let r = egui::Rect::from_min_size(pos2(rect.left() + w * i as f32, rect.top()), vec2(w, rect.height())).shrink(3.0);
-        let resp = ui.interact(r, ui.scope_id().with(("seg", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        if resp.clicked() {
-            *current = i;
-        }
-        let active = *current == i;
-        if active {
-            ui.painter().rect_filled(r, 8.0, p.accent);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(r, 8.0, Color32::from_white_alpha(10));
-        }
-        let color = if active { p.on_accent } else { p.muted };
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, *label, title_font(13.5), color);
+/// Choix de l'ambiance : une miniature de chaque fond (avec ses lueurs) et son nom,
+/// sur deux rangées ; la sélection est entourée de sa couleur d'accent.
+fn theme_picker(ui: &mut egui::Ui, p: &Palette, current: &mut Theme) {
+    const PER_ROW: usize = 7;
+    let gap = 8.0;
+    let w = ((ui.available_width() - gap * (PER_ROW as f32 - 1.0)) / PER_ROW as f32).floor();
+    let (tile, label_h) = (vec2(w, w * 0.62), 18.0);
+    for row in theme::THEMES.chunks(PER_ROW) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &t in row {
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, tile.y + label_h), Sense::click());
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(theme::theme_name(t));
+                if resp.clicked() {
+                    *current = t;
+                }
+                let tp = Palette::of(t);
+                let r = egui::Rect::from_min_size(rect.min, tile);
+                // Le fond et ses lueurs, découpés à la miniature
+                theme::paint_scene(&ui.painter_at(r.shrink(1.0)), r.shrink(1.0), &tp, false);
+                let selected = *current == t;
+                let stroke = if selected {
+                    Stroke::new(2.0, tp.accent)
+                } else if resp.hovered() {
+                    Stroke::new(1.0, p.line_strong)
+                } else {
+                    Stroke::new(1.0, p.line)
+                };
+                ui.painter().rect_stroke(r, 8.0, stroke, StrokeKind::Inside);
+                // Pastille de la couleur d'accent
+                ui.painter().circle_filled(r.right_bottom() - vec2(9.0, 9.0), 4.0, tp.accent);
+                let color = if selected { p.text } else { p.muted };
+                ui.painter().text(pos2(r.center().x, r.bottom() + 9.0), Align2::CENTER_CENTER, theme::theme_name(t), egui::FontId::proportional(11.5), color);
+            }
+        });
     }
 }
 

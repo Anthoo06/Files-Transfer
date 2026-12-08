@@ -1,6 +1,8 @@
 //! Thème visuel : fond noir, lueurs colorées douces, une seule couleur d'accent,
-//! bordures fines et texte blanc / gris. Quatre ambiances : Horizon (par défaut),
-//! Aurore, Crépuscule et Abysse.
+//! bordures fines et texte blanc / gris. Quatorze ambiances : Horizon (par défaut),
+//! Aurore, Crépuscule, Abysse, puis des variantes sans lueur (Nuit, Encre, Prune),
+//! à lueur discrète (Sable), petite (Braise), nombreuses (Constellation), en bandes
+//! (Néon) ou en nuages (Forêt, Lagon, Galaxie).
 //!
 //! egui ne sait pas flouter : les lueurs sont des maillages elliptiques dont la
 //! transparence décroît en douceur du centre vers le bord.
@@ -52,17 +54,31 @@ pub struct Palette {
 
 impl Palette {
     pub fn of(theme: Theme) -> Palette {
-        let accent = match theme {
-            Theme::Horizon => Color32::from_rgb(103, 232, 249),
-            Theme::Aurore => Color32::from_rgb(94, 234, 212),
-            Theme::Crepuscule => Color32::from_rgb(253, 186, 116),
-            Theme::Abysse => Color32::from_rgb(96, 165, 250),
+        let rgb = |r, g, b| Color32::from_rgb(r, g, b);
+        // Couleur d'accent et couleur du fond
+        let (accent, bg) = match theme {
+            Theme::Horizon => (rgb(103, 232, 249), Color32::BLACK),
+            Theme::Aurore => (rgb(94, 234, 212), Color32::BLACK),
+            Theme::Crepuscule => (rgb(253, 186, 116), Color32::BLACK),
+            Theme::Abysse => (rgb(96, 165, 250), Color32::BLACK),
+            Theme::Nuit => (rgb(226, 232, 240), Color32::BLACK),
+            Theme::Encre => (rgb(125, 211, 252), rgb(7, 11, 26)),
+            Theme::Prune => (rgb(244, 114, 182), rgb(19, 7, 22)),
+            Theme::Sable => (rgb(232, 194, 140), rgb(20, 15, 9)),
+            Theme::Foret => (rgb(134, 239, 172), rgb(3, 11, 7)),
+            Theme::Braise => (rgb(251, 113, 133), Color32::BLACK),
+            Theme::Constellation => (rgb(196, 181, 253), rgb(3, 3, 9)),
+            Theme::Neon => (rgb(232, 121, 249), Color32::BLACK),
+            Theme::Lagon => (rgb(45, 212, 191), rgb(2, 12, 16)),
+            Theme::Galaxie => (rgb(167, 139, 250), rgb(5, 3, 12)),
         };
+        // Fenêtres et champs : un peu plus clairs que le fond, de la même teinte
+        let lift = |t: f32| if bg == Color32::BLACK { None } else { Some(mix(bg, Color32::WHITE, t)) };
         Palette {
             theme,
-            bg: Color32::BLACK,
-            surface: Color32::from_rgb(12, 12, 14),
-            field: Color32::from_rgb(14, 14, 17),
+            bg,
+            surface: lift(0.045).unwrap_or(rgb(12, 12, 14)),
+            field: lift(0.06).unwrap_or(rgb(14, 14, 17)),
             line: Color32::from_white_alpha(24),
             line_strong: Color32::from_white_alpha(42),
             text: Color32::from_rgb(244, 244, 245),
@@ -91,6 +107,41 @@ impl Palette {
             (Theme::Crepuscule, false) => vec![g(0.0, 0.0, 520.0, 460.0, ORANGE, 0.20), g(1.0, 1.0, 620.0, 500.0, PURPLE, 0.24)],
             (Theme::Abysse, true) => vec![g(0.5, -0.08, 900.0, 620.0, DEEP, 0.38)],
             (Theme::Abysse, false) => vec![g(0.5, -0.14, 1300.0, 620.0, DEEP, 0.22)],
+            // Sans lueur : seule la couleur du fond change
+            (Theme::Nuit | Theme::Encre | Theme::Prune, _) => vec![],
+            // Voile doré à peine visible, très large
+            (Theme::Sable, _) => vec![g(0.5, -0.25, 1800.0, 560.0, (217, 119, 6), 0.13)],
+            // Une grande lueur verte, une petite en face
+            (Theme::Foret, _) => vec![g(-0.05, 1.05, 1000.0, 800.0, (34, 197, 94), 0.26), g(1.0, -0.02, 420.0, 320.0, (16, 185, 129), 0.13)],
+            // Petite, très lumineuse : un cœur orange dans du rouge
+            (Theme::Braise, _) => vec![g(0.5, 1.03, 420.0, 170.0, (239, 68, 68), 0.62), g(0.5, 1.03, 170.0, 70.0, (251, 146, 60), 0.75)],
+            // Beaucoup de petites lueurs de couleurs différentes
+            (Theme::Constellation, _) => vec![
+                g(0.08, 0.14, 110.0, 110.0, (167, 139, 250), 0.45),
+                g(0.27, 0.62, 70.0, 70.0, (34, 211, 238), 0.50),
+                g(0.44, 0.08, 60.0, 60.0, (255, 255, 255), 0.30),
+                g(0.62, 0.36, 130.0, 130.0, (236, 72, 153), 0.30),
+                g(0.88, 0.12, 80.0, 80.0, (34, 211, 238), 0.45),
+                g(0.93, 0.66, 150.0, 150.0, (167, 139, 250), 0.38),
+                g(0.15, 0.90, 140.0, 140.0, (59, 130, 246), 0.35),
+                g(0.55, 0.92, 90.0, 90.0, (255, 255, 255), 0.22),
+                g(0.75, 0.84, 60.0, 60.0, (236, 72, 153), 0.45),
+                g(0.36, 0.33, 50.0, 50.0, (255, 255, 255), 0.25),
+            ],
+            // Deux bandes fines et larges
+            (Theme::Neon, _) => vec![g(0.5, 0.0, 1900.0, 95.0, (217, 70, 239), 0.50), g(0.5, 1.0, 1900.0, 95.0, (34, 211, 238), 0.50)],
+            // Trois lueurs moyennes qui se chevauchent
+            (Theme::Lagon, _) => vec![
+                g(0.18, 0.92, 620.0, 480.0, (20, 184, 166), 0.24),
+                g(0.78, 1.0, 720.0, 440.0, (6, 182, 212), 0.22),
+                g(0.52, 0.62, 420.0, 300.0, (52, 211, 153), 0.10),
+            ],
+            // Très grand nuage central et deux plus petits
+            (Theme::Galaxie, _) => vec![
+                g(0.5, 0.45, 1150.0, 720.0, (124, 58, 237), 0.20),
+                g(0.22, 0.28, 380.0, 300.0, (59, 130, 246), 0.20),
+                g(0.80, 0.72, 400.0, 330.0, (236, 72, 153), 0.18),
+            ],
         }
     }
 }
@@ -102,10 +153,35 @@ pub fn theme_name(t: Theme) -> &'static str {
         Theme::Aurore => "Aurore",
         Theme::Crepuscule => "Crépuscule",
         Theme::Abysse => "Abysse",
+        Theme::Nuit => "Nuit",
+        Theme::Encre => "Encre",
+        Theme::Prune => "Prune",
+        Theme::Sable => "Sable",
+        Theme::Foret => "Forêt",
+        Theme::Braise => "Braise",
+        Theme::Constellation => "Constellation",
+        Theme::Neon => "Néon",
+        Theme::Lagon => "Lagon",
+        Theme::Galaxie => "Galaxie",
     }
 }
 
-pub const THEMES: [Theme; 4] = [Theme::Horizon, Theme::Aurore, Theme::Crepuscule, Theme::Abysse];
+pub const THEMES: [Theme; 14] = [
+    Theme::Horizon,
+    Theme::Aurore,
+    Theme::Crepuscule,
+    Theme::Abysse,
+    Theme::Nuit,
+    Theme::Encre,
+    Theme::Prune,
+    Theme::Sable,
+    Theme::Foret,
+    Theme::Braise,
+    Theme::Constellation,
+    Theme::Neon,
+    Theme::Lagon,
+    Theme::Galaxie,
+];
 
 // ------------------------------------------------------------------ Polices et style
 
@@ -250,8 +326,11 @@ pub fn glow(center: Pos2, radius: Vec2, color: Color32) -> Shape {
 
 /// Fond de la fenêtre : noir et lueurs du thème.
 pub fn paint_background(ui: &Ui, p: &Palette, login: bool) {
-    let rect = ui.max_rect();
-    let painter = ui.painter();
+    paint_scene(ui.painter(), ui.max_rect(), p, login);
+}
+
+/// Fond et lueurs d'un thème dans `rect` (la fenêtre, ou un aperçu miniature).
+pub fn paint_scene(painter: &egui::Painter, rect: Rect, p: &Palette, login: bool) {
     painter.rect_filled(rect, 0.0, p.bg);
     let scale = rect.height() / 620.0;
     // L'écran principal est couvert de cartes : ses lueurs sont un peu renforcées.

@@ -20,6 +20,26 @@ pub enum Theme {
     Crepuscule,
     /// Large lueur bleue venue du haut
     Abysse,
+    /// Noir pur, sans lueur
+    Nuit,
+    /// Bleu nuit uni, sans lueur
+    Encre,
+    /// Prune sombre unie, sans lueur
+    Prune,
+    /// Fond chaud, voile doré très léger en haut
+    Sable,
+    /// Vert profond venu du coin bas gauche
+    Foret,
+    /// Petite braise rouge et orange en bas
+    Braise,
+    /// Une dizaine de petites lueurs dispersées
+    Constellation,
+    /// Deux bandes fines, magenta en haut, cyan en bas
+    Neon,
+    /// Trois lueurs turquoise et vertes en bas
+    Lagon,
+    /// Grand nuage violet au centre, bleu et rose autour
+    Galaxie,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

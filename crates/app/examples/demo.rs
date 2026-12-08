@@ -202,13 +202,35 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     shot("5-parametres.png");
     set(&|s| s.settings = Some(false));
 
-    for (i, (theme, name)) in [(Theme::Aurore, "aurore"), (Theme::Crepuscule, "crepuscule"), (Theme::Abysse, "abysse")].into_iter().enumerate() {
+    // Chaque ambiance sur l'écran principal (« ambiance-NN-nom.png »)
+    let themes = [
+        (Theme::Aurore, "aurore"),
+        (Theme::Crepuscule, "crepuscule"),
+        (Theme::Abysse, "abysse"),
+        (Theme::Nuit, "nuit"),
+        (Theme::Encre, "encre"),
+        (Theme::Prune, "prune"),
+        (Theme::Sable, "sable"),
+        (Theme::Foret, "foret"),
+        (Theme::Braise, "braise"),
+        (Theme::Constellation, "constellation"),
+        (Theme::Neon, "neon"),
+        (Theme::Lagon, "lagon"),
+        (Theme::Galaxie, "galaxie"),
+    ];
+    for (i, (theme, name)) in themes.into_iter().enumerate() {
         let mut st = alice.model.lock().unwrap().settings.clone();
         st.theme = theme;
         alice.send(Cmd::SaveSettings(st));
-        std::thread::sleep(Duration::from_millis(800));
-        shot(&format!("{}-{name}.png", i + 6));
+        std::thread::sleep(Duration::from_millis(700));
+        shot(&format!("ambiance-{:02}-{name}.png", i + 2));
     }
+    // Paramètres ouverts : le sélecteur d'ambiance (Galaxie choisie)
+    set(&|s| s.settings = Some(true));
+    std::thread::sleep(Duration::from_millis(600));
+    shot("ambiance-choix.png");
+    set(&|s| s.settings = Some(false));
+    std::thread::sleep(Duration::from_millis(300));
 
     // Fermeture pendant le gros envoi : l'application demande confirmation,
     // et la mise en veille est retenue
