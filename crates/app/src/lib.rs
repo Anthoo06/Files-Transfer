@@ -318,6 +318,36 @@ mod tests_actions {
         assert_eq!(fmt_when(jan1 - 3600 * 15 - 1, jan1, 0, 0), "hier 23:59");
         assert_eq!(fmt_when(jan1, jan1, -16 * 3600, -16 * 3600), "aujourd'hui 23:00", "fuseau négatif");
     }
+
+    #[test]
+    fn nouveau_nom_d_un_ami() {
+        // Rien ne change : même nom, espaces autour, ou vide sans surnom
+        assert_eq!(new_alias("gab", None, "gab"), None);
+        assert_eq!(new_alias("  gab  ", None, "gab"), None);
+        assert_eq!(new_alias("", None, "gab"), None);
+        assert_eq!(new_alias("   ", None, "gab"), None);
+        assert_eq!(new_alias("Gaby", Some("Gaby"), "gab"), None);
+        // Nouveau surnom (nettoyé des espaces)
+        assert_eq!(new_alias("Gaby", None, "gab"), Some("Gaby".into()));
+        assert_eq!(new_alias("  Gabriel ", Some("Gaby"), "gab"), Some("Gabriel".into()));
+        // Vide avec un surnom : on reprend son propre nom
+        assert_eq!(new_alias("", Some("Gaby"), "gab"), Some(String::new()));
+        // Taper son vrai nom enlève aussi le surnom
+        assert_eq!(new_alias("gab", Some("Gaby"), "gab"), Some("gab".into()));
+        // La casse compte
+        assert_eq!(new_alias("Gab", None, "gab"), Some("Gab".into()));
+    }
+
+    #[test]
+    fn choix_du_menu_des_amis() {
+        let all = [FriendChoice::Rename, FriendChoice::Security, FriendChoice::Remove];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(a == b, i == j);
+            }
+        }
+        assert_eq!(format!("{:?}", FriendChoice::Remove), "Remove");
+    }
 }
 
 /// Clé tirée au hasard à chaque lancement : seules les notifications de cette
@@ -435,6 +465,10 @@ pub struct App {
     confirm_remove: Option<String>,
     /// Nom affiché en cours de saisie (ami concerné, texte)
     rename: Option<(String, String)>,
+    /// Fenêtre « Renommer » ouverte depuis le menu « ••• » : (ami, nom tapé)
+    rename_box: Option<(String, String)>,
+    /// Démo : menu « ••• » à ouvrir pour cet ami
+    open_menu: Option<String>,
     // Paramètres
     settings_open: bool,
     draft: Option<Settings>,
@@ -511,6 +545,8 @@ impl App {
             details: None,
             confirm_remove: None,
             rename: None,
+            rename_box: None,
+            open_menu: None,
             settings_open: false,
             draft: None,
             pwd_old: String::new(),
@@ -605,7 +641,18 @@ impl App {
         self.history_open = false;
         self.details = None;
         self.editor = None;
+        self.rename_box = None;
+        self.confirm_remove = None;
+        let id_of = |app: &Self, name: &str| app.core.lock().friends.iter().find(|f| f.name == name).map(|f| f.id.clone());
         match panel {
+            p if p.starts_with("menu:") => {
+                self.friends_open = true;
+                self.open_menu = id_of(self, &p[5..]);
+            }
+            p if p.starts_with("renommer:") => {
+                self.rename_box = id_of(self, &p[9..]).map(|id| (id, "Gaby".to_string()));
+            }
+            p if p.starts_with("supprimer:") => self.confirm_remove = id_of(self, &p[10..]),
             "general" | "apparence" | "compte" => {
                 self.settings_open = true;
                 self.settings_tab = ["general", "apparence", "compte"].iter().position(|t| *t == panel).unwrap_or(0);
@@ -972,6 +1019,7 @@ impl App {
 
         self.friends_drawer(ui.ctx(), v, top);
         self.friend_details(ui.ctx(), v);
+        self.friend_dialogs(ui.ctx(), v);
     }
 
     /// Destinataires choisis encore dans la liste d'amis.
@@ -1382,7 +1430,8 @@ impl App {
         if t <= 0.0 {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let dialog = self.rename_box.is_some() || self.confirm_remove.is_some();
+        if !dialog && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.close_friends();
         }
         let screen = ctx.content_rect();
@@ -1574,12 +1623,32 @@ impl App {
         if let Some(s) = &f.similar {
             child.label(RichText::new("⚠").small().color(p.warn)).on_hover_text(trf("Nom proche de : {}. Le début de l'empreinte les distingue ; vous pouvez le renommer (•••).", &[s]));
         }
-        let (mut info, mut toggle) = (false, false);
+        let (mut choice, mut toggle) = (None, false);
         let only = sel && self.selected.len() == 1;
+        let menu_id = egui::Id::unique(("menu-ami", &f.id));
+        if self.open_menu.as_deref() == Some(f.id.as_str()) {
+            self.open_menu = None;
+            egui::Popup::open_id(ui.ctx(), menu_id);
+        }
+        let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if hovered || self.details.as_deref() == Some(f.id.as_str()) {
-                let r = ui.add(egui::Button::new(RichText::new("•••").size(13.0).color(p.muted)).frame(false)).on_hover_text(tr("Sécurité et options"));
-                info = r.clicked();
+            if hovered || menu_open || self.details.as_deref() == Some(f.id.as_str()) {
+                let r = ui.add(egui::Button::new(RichText::new("•••").size(13.0).color(p.muted)).frame(false)).on_hover_text(tr("Options"));
+                egui::Popup::menu(&r).id(menu_id).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                    ui.set_min_width(200.0);
+                    for (item, label, color) in [
+                        (FriendChoice::Rename, tr("Renommer…"), p.text),
+                        (FriendChoice::Security, tr("Numéro de sécurité…"), p.text),
+                        (FriendChoice::Remove, tr("Supprimer des amis"), p.danger),
+                    ] {
+                        if item == FriendChoice::Remove {
+                            ui.separator();
+                        }
+                        if ui.button(RichText::new(label).size(14.0).color(color)).clicked() {
+                            choice = Some(item);
+                        }
+                    }
+                });
                 // Plusieurs destinataires : « + » ajoute cet ami, « − » le retire
                 if !only {
                     let (sym, tip) = if sel { ("−", tr("Retirer des destinataires")) } else { ("+", tr("Ajouter aux destinataires")) };
@@ -1590,9 +1659,15 @@ impl App {
                 ui.label(RichText::new("✔").color(p.accent));
             }
         });
-        if info {
-            self.details = Some(f.id.clone());
-            self.close_friends();
+        if let Some(c) = choice {
+            match c {
+                FriendChoice::Rename => self.rename_box = Some((f.id.clone(), f.alias.clone().unwrap_or_else(|| f.own_name.clone()))),
+                FriendChoice::Security => {
+                    self.details = Some(f.id.clone());
+                    self.close_friends();
+                }
+                FriendChoice::Remove => self.confirm_remove = Some(f.id.clone()),
+            }
         } else if toggle {
             if sel {
                 self.selected.retain(|s| s != &f.id);
@@ -1670,22 +1745,90 @@ impl App {
                     if f.status == KeyStatus::Trusted && theme::primary_button(ui, &p, tr("Les numéros correspondent"), true, None).clicked() {
                         self.core.send(Cmd::MarkVerified(f.id.clone()));
                     }
-                    if self.confirm_remove.as_deref() == Some(f.id.as_str()) {
-                        if theme::ghost_button(ui, &p, tr("Confirmer le retrait"), p.danger).clicked() {
-                            self.core.send(Cmd::RemoveFriend(f.id.clone()));
-                            self.confirm_remove = None;
-                            self.details = None;
-                            self.selected.retain(|s| s != &f.id);
-                        }
-                    } else if theme::ghost_button(ui, &p, tr("Retirer des amis"), p.muted).clicked() {
+                    if theme::ghost_button(ui, &p, tr("Supprimer des amis"), p.danger).clicked() {
                         self.confirm_remove = Some(f.id.clone());
                     }
                 });
             });
         if !open {
             self.details = None;
-            self.confirm_remove = None;
             self.rename = None;
+        }
+    }
+
+    /// Fenêtres « Renommer » et « Supprimer des amis » ouvertes depuis le menu « ••• ».
+    fn friend_dialogs(&mut self, ctx: &egui::Context, v: &View) {
+        let p = self.p;
+        let frame = egui::Frame::new()
+            .fill(p.surface)
+            .corner_radius(14)
+            .inner_margin(egui::Margin::same(22))
+            .stroke(Stroke::new(1.0, p.line))
+            .shadow(egui::Shadow { offset: [0, 10], blur: 40, spread: 0, color: Color32::from_black_alpha(140) });
+
+        if let Some((id, mut text)) = self.rename_box.take() {
+            if let Some(f) = v.friends.iter().find(|f| f.id == id) {
+                let next = new_alias(&text, f.alias.as_deref(), &f.own_name);
+                let (mut go, mut cancel) = (false, false);
+                let m = egui::Modal::new(egui::Id::unique("renommer-ami")).frame(frame).show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    ui.label(RichText::new(trf("Renommer {}", &[&f.name])).font(title_font(18.0)));
+                    ui.add_space(10.0);
+                    let r = ui.add(theme::field(&mut text, &f.own_name, &p).desired_width(f32::INFINITY));
+                    if ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
+                    }
+                    go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(trf("Visible seulement chez vous. Laissez vide pour reprendre son nom : {}", &[&f.own_name])).small().color(p.muted));
+                    ui.add_space(14.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        go |= theme::primary_button(ui, &p, tr("Renommer"), next.is_some(), None).clicked();
+                        ui.add_space(6.0);
+                        cancel = theme::ghost_button(ui, &p, tr("Annuler"), p.text).clicked();
+                    });
+                });
+                if let (true, Some(alias)) = (go, new_alias(&text, f.alias.as_deref(), &f.own_name)) {
+                    self.core.send(Cmd::RenameFriend { who: f.id.clone(), alias });
+                    self.rename = None;
+                } else if !(cancel || m.should_close()) {
+                    self.rename_box = Some((id, text));
+                }
+            }
+        }
+
+        if let Some(id) = self.confirm_remove.clone() {
+            let Some(f) = v.friends.iter().find(|f| f.id == id) else {
+                self.confirm_remove = None;
+                return;
+            };
+            let (mut yes, mut no) = (false, false);
+            let m = egui::Modal::new(egui::Id::unique("supprimer-ami")).frame(frame).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.horizontal(|ui| {
+                    theme::avatar(ui, &p, &f.name, 36.0, None);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(trf("Supprimer {} de vos amis ?", &[&f.name])).font(title_font(18.0)));
+                });
+                ui.add_space(10.0);
+                ui.label(RichText::new(tr("Vous ne pourrez plus vous envoyer de fichiers ni de messages, et les transferts en cours avec cette personne seront annulés. Pour vous retrouver, il faudra vous réinviter.")).color(p.muted));
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    yes = theme::danger_button(ui, &p, tr("Supprimer"), None).clicked();
+                    ui.add_space(6.0);
+                    no = theme::ghost_button(ui, &p, tr("Annuler"), p.text).clicked();
+                });
+            });
+            if yes {
+                self.core.send(Cmd::RemoveFriend(f.id.clone()));
+                self.confirm_remove = None;
+                self.selected.retain(|s| s != &f.id);
+                if self.details.as_deref() == Some(f.id.as_str()) {
+                    self.details = None;
+                }
+            } else if no || m.should_close() {
+                self.confirm_remove = None;
+            }
         }
     }
 
@@ -1972,6 +2115,7 @@ impl App {
             self.friends_open = false;
             self.adding = false;
             self.details = None;
+            self.rename_box = None;
             self.confirm_remove = None;
             self.add_input.clear();
             // Sinon l'historique (et un renommage en cours) réapparaîtraient à la connexion suivante
@@ -2779,6 +2923,24 @@ fn recipient_chip(ui: &mut egui::Ui, p: &Palette, f: Option<&FriendView>, more: 
     painter.line_segment([ch + vec2(-4.5, -2.0), ch + vec2(0.0, 2.5)], s);
     painter.line_segment([ch + vec2(0.0, 2.5), ch + vec2(4.5, -2.0)], s);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Choix du menu « ••• » d'un ami.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FriendChoice {
+    Rename,
+    Security,
+    Remove,
+}
+
+/// Nom à donner à un ami, ou `None` si rien ne change. Vide : il reprend son propre nom.
+fn new_alias(input: &str, alias: Option<&str>, own: &str) -> Option<String> {
+    let t = input.trim();
+    if t == alias.unwrap_or(own) || (t.is_empty() && alias.is_none()) {
+        None
+    } else {
+        Some(t.to_string())
+    }
 }
 
 /// Premier lien web (http ou https) du texte, sans la ponctuation qui le suit.

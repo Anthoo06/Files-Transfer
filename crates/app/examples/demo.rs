@@ -295,7 +295,7 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     std::thread::sleep(Duration::from_millis(400));
 
     // Chaque panneau (« panneau-*.png »)
-    for panel in ["general", "apparence", "compte", "historique", "ami:bob"] {
+    for panel in ["general", "apparence", "compte", "historique", "ami:bob", "menu:bob", "renommer:bob", "supprimer:bob"] {
         set(&|s| s.panel = Some(panel.to_string()));
         std::thread::sleep(Duration::from_millis(700));
         shot(&format!("panneau-{}.png", panel.replace(':', "-")));

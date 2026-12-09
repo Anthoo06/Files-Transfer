@@ -477,6 +477,25 @@ pub fn primary_button(ui: &mut Ui, p: &Palette, text: &str, enabled: bool, width
     }
 }
 
+/// Bouton d'action destructrice : rouge plein, texte blanc.
+pub fn danger_button(ui: &mut Ui, p: &Palette, text: &str, width: Option<f32>) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), title_font(14.5), Color32::WHITE);
+    let size = vec2(width.unwrap_or(galley.size().x + 32.0), 38.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let fill = if resp.hovered() {
+            painter.add(Shadow { offset: [0, 0], blur: 22, spread: 0, color: with_alpha(p.danger, 90) }.as_shape(rect, 10.0));
+            mix(p.danger, Color32::WHITE, 0.12)
+        } else {
+            p.danger
+        };
+        painter.rect_filled(rect, 10.0, fill);
+        painter.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Bouton secondaire : transparent, bordure fine, texte de la couleur donnée.
 pub fn ghost_button(ui: &mut Ui, p: &Palette, text: &str, color: Color32) -> Response {
     ghost_button_sized(ui, p, text, color, None)
