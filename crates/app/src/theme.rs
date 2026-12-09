@@ -51,6 +51,10 @@ pub fn resolve(theme: Theme, look: &Look) -> (Palette, Scene) {
             let bg = dark_enough(mix(Color32::BLACK, c, 0.13));
             (Palette::make(readable(c), bg), Scene { bg, login: vec![], main: vec![] })
         }
+        LookMode::Clair => {
+            let p = Palette::light(deep(c3(look.color)));
+            (p, Scene { bg: p.bg, login: vec![], main: vec![] })
+        }
         LookMode::Halos => match look.custom_theme() {
             Some(t) => custom_scene(&t.halos),
             None => preset(theme),
@@ -108,6 +112,17 @@ pub fn readable(c: Color32) -> Color32 {
     out
 }
 
+/// Couleur assez foncée pour un bouton ou un lien sur fond clair (assombrie si besoin, teinte gardée).
+pub fn deep(c: Color32) -> Color32 {
+    let mut out = c;
+    let mut t = 0.0;
+    while luminance(out) > 0.42 && t < 1.0 {
+        t += 0.05;
+        out = mix(c, Color32::BLACK, t);
+    }
+    out
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Palette {
     pub bg: Color32,
@@ -122,6 +137,8 @@ pub struct Palette {
     pub on_accent: Color32,
     pub danger: Color32,
     pub warn: Color32,
+    /// Fond clair (texte foncé)
+    pub light: bool,
 }
 
 impl Palette {
@@ -145,6 +162,34 @@ impl Palette {
         Palette::make(accent, bg)
     }
 
+    /// Palette claire : fond blanc cassé, cartes blanches, texte presque noir.
+    pub fn light(accent: Color32) -> Palette {
+        let rgb = |r, g, b| Color32::from_rgb(r, g, b);
+        Palette {
+            bg: rgb(243, 244, 246),
+            surface: Color32::WHITE,
+            field: rgb(248, 248, 250),
+            line: Color32::from_black_alpha(26),
+            line_strong: Color32::from_black_alpha(48),
+            text: rgb(24, 24, 27),
+            muted: rgb(96, 96, 106),
+            accent,
+            on_accent: if luminance(accent) < 0.55 { Color32::WHITE } else { rgb(9, 9, 11) },
+            danger: rgb(220, 38, 38),
+            warn: rgb(180, 83, 9),
+            light: true,
+        }
+    }
+
+    /// Voile pour survols, cartes et pastilles : blanc sur fond sombre, noir sur fond clair.
+    pub fn tint(&self, a: u8) -> Color32 {
+        if self.light {
+            Color32::from_black_alpha(a)
+        } else {
+            Color32::from_white_alpha(a)
+        }
+    }
+
     /// Palette à partir d'une couleur d'accent et d'une couleur de fond.
     pub fn make(accent: Color32, bg: Color32) -> Palette {
         let rgb = |r, g, b| Color32::from_rgb(r, g, b);
@@ -163,6 +208,7 @@ impl Palette {
             on_accent: if luminance(accent) < 0.35 { Color32::WHITE } else { Color32::from_rgb(9, 9, 11) },
             danger: Color32::from_rgb(248, 113, 113),
             warn: Color32::from_rgb(252, 211, 77),
+            light: false,
         }
     }
 }
@@ -288,9 +334,10 @@ pub fn install_fonts(ctx: &egui::Context) {
 }
 
 pub fn apply_style(ctx: &egui::Context, p: &Palette) {
-    ctx.set_theme(egui::Theme::Dark);
+    let mode = if p.light { egui::Theme::Light } else { egui::Theme::Dark };
+    ctx.set_theme(mode);
     let p = *p;
-    ctx.style_mut_of(egui::Theme::Dark, move |s| {
+    ctx.style_mut_of(mode, move |s| {
         use TextStyle::*;
         s.text_styles = [
             (Heading, title_font(22.0)),
@@ -306,15 +353,15 @@ pub fn apply_style(ctx: &egui::Context, p: &Palette) {
         s.spacing.window_margin = egui::Margin::same(20);
 
         let v = &mut s.visuals;
-        *v = egui::Visuals::dark();
+        *v = if p.light { egui::Visuals::light() } else { egui::Visuals::dark() };
         v.override_text_color = Some(p.text);
         v.weak_text_color = Some(p.muted);
         v.panel_fill = Color32::TRANSPARENT;
         v.window_fill = p.surface;
         v.window_stroke = Stroke::new(1.0, p.line_strong);
         v.window_corner_radius = CornerRadius::same(16);
-        v.window_shadow = Shadow { offset: [0, 12], blur: 48, spread: 0, color: Color32::from_black_alpha(200) };
-        v.popup_shadow = Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(160) };
+        v.window_shadow = Shadow { offset: [0, 12], blur: 48, spread: 0, color: Color32::from_black_alpha(if p.light { 40 } else { 200 }) };
+        v.popup_shadow = Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(if p.light { 36 } else { 160 }) };
         v.menu_corner_radius = CornerRadius::same(10);
         v.extreme_bg_color = p.field;
         v.text_edit_bg_color = Some(p.field);
@@ -332,10 +379,10 @@ pub fn apply_style(ctx: &egui::Context, p: &Palette) {
         w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
         w.noninteractive.corner_radius = r;
         for (st, fill, stroke) in [
-            (&mut w.inactive, Color32::from_white_alpha(8), p.line),
-            (&mut w.hovered, Color32::from_white_alpha(16), p.line_strong),
-            (&mut w.active, Color32::from_white_alpha(22), with_alpha(p.accent, 160)),
-            (&mut w.open, Color32::from_white_alpha(16), p.line_strong),
+            (&mut w.inactive, p.tint(8), p.line),
+            (&mut w.hovered, p.tint(16), p.line_strong),
+            (&mut w.active, p.tint(22), with_alpha(p.accent, 160)),
+            (&mut w.open, p.tint(16), p.line_strong),
         ] {
             st.bg_fill = fill;
             st.weak_bg_fill = fill;
@@ -443,7 +490,7 @@ pub fn card<R>(ui: &mut Ui, p: &Palette, highlight: bool, add: impl FnOnce(&mut 
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(16, 14))
         .corner_radius(12)
-        .fill(Color32::from_white_alpha(6))
+        .fill(p.tint(6))
         .stroke(Stroke::new(1.0, if highlight { with_alpha(p.accent, 120) } else { p.line }))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -460,7 +507,7 @@ pub fn primary_button(ui: &mut Ui, p: &Palette, text: &str, enabled: bool, width
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let (fill, color) = if !enabled {
-            (Color32::from_white_alpha(18), p.muted)
+            (p.tint(18), p.muted)
         } else if resp.hovered() {
             painter.add(Shadow { offset: [0, 0], blur: 22, spread: 0, color: with_alpha(p.accent, 90) }.as_shape(rect, 10.0));
             (mix(p.accent, Color32::WHITE, 0.15), p.on_accent)
@@ -510,7 +557,7 @@ pub fn ghost_button_sized(ui: &mut Ui, p: &Palette, text: &str, color: Color32, 
         let painter = ui.painter();
         let hovered = resp.hovered();
         if hovered {
-            painter.rect_filled(rect, 9.0, Color32::from_white_alpha(12));
+            painter.rect_filled(rect, 9.0, p.tint(12));
         }
         painter.rect_stroke(rect, 9.0, Stroke::new(1.0, if hovered { with_alpha(p.text, 70) } else { p.line_strong }), StrokeKind::Inside);
         painter.galley(rect.center() - galley.size() / 2.0, galley, color);
@@ -542,7 +589,7 @@ pub fn progress(ui: &mut Ui, p: &Palette, frac: f32, active: bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
     let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
     let painter = ui.painter();
-    painter.rect_filled(bar, 2.0, Color32::from_white_alpha(20));
+    painter.rect_filled(bar, 2.0, p.tint(20));
     let frac = frac.clamp(0.0, 1.0);
     if frac > 0.0 {
         let fill = Rect::from_min_size(bar.min, vec2((bar.width() * frac).max(4.0), bar.height()));
@@ -614,7 +661,7 @@ pub fn status_dot(painter: &egui::Painter, p: &Palette, center: Pos2, dot: Dot) 
 pub fn avatar(ui: &mut Ui, p: &Palette, name: &str, size: f32, dot: Option<Dot>) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let painter = ui.painter();
-    painter.circle_filled(rect.center(), size / 2.0, Color32::from_white_alpha(10));
+    painter.circle_filled(rect.center(), size / 2.0, p.tint(10));
     painter.circle_stroke(rect.center(), size / 2.0 - 0.5, Stroke::new(1.0, p.line_strong));
     let initial = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
     painter.text(rect.center(), Align2::CENTER_CENTER, initial, title_font(size * 0.42), p.text);
@@ -630,7 +677,7 @@ pub fn avatar(ui: &mut Ui, p: &Palette, name: &str, size: f32, dot: Option<Dot>)
 pub fn logo(ui: &mut Ui, p: &Palette, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, size * 0.27, Color32::from_white_alpha(8));
+    painter.rect_filled(rect, size * 0.27, p.tint(8));
     painter.rect_stroke(rect, size * 0.27, Stroke::new(1.0, p.line_strong), StrokeKind::Inside);
     let s = Stroke::new((size * 0.045).max(1.6), p.accent);
     // Flèche → dessinée dans un carré de 24 unités centré (comme l'icône de la maquette)
@@ -719,5 +766,50 @@ mod tests {
         // Aucun halo : accent par défaut, pas de panique
         let (p, _) = custom_scene(&[]);
         assert_eq!(p.accent, Color32::from_rgb(103, 232, 249));
+    }
+
+    #[test]
+    fn theme_clair() {
+        for color in [[37, 99, 235], [255, 255, 0], [255, 255, 255], [0, 0, 0], [94, 234, 212], [220, 40, 40]] {
+            let look = Look { mode: LookMode::Clair, color, ..Look::default() };
+            let (p, scene) = resolve(Theme::Horizon, &look);
+            assert!(p.light, "palette claire");
+            assert!(scene.login.is_empty() && scene.main.is_empty(), "pas de halos sur fond clair");
+            assert_eq!(scene.bg, p.bg);
+            assert!(luminance(p.bg) > 0.9 && luminance(p.surface) > 0.95, "fond clair");
+            assert!(luminance(p.text) < 0.15 && luminance(p.muted) < 0.5, "texte foncé");
+            // L'accent reste lisible sur le blanc, même choisi très clair
+            assert!(luminance(p.accent) <= 0.42 + 1e-3, "{color:?} → {:?}", p.accent);
+            // Texte des boutons lisible sur l'accent
+            let gap = (luminance(p.accent) - luminance(p.on_accent)).abs();
+            assert!(gap > 0.3, "{color:?} : écart {gap}");
+        }
+    }
+
+    #[test]
+    fn voile_selon_le_fond() {
+        let dark = Palette::of(Theme::Horizon);
+        let light = Palette::light(Color32::from_rgb(37, 99, 235));
+        assert!(!dark.light);
+        assert_eq!(dark.tint(12), Color32::from_white_alpha(12));
+        assert_eq!(light.tint(12), Color32::from_black_alpha(12));
+        assert_eq!(light.tint(0), Color32::TRANSPARENT);
+        for t in THEMES {
+            assert!(!Palette::of(t).light, "les thèmes de halos restent sombres");
+        }
+        let (p, _) = resolve(Theme::Aurore, &Look { mode: LookMode::Couleur, ..Look::default() });
+        assert!(!p.light, "le mode Couleur reste sombre");
+    }
+
+    #[test]
+    fn couleur_foncee() {
+        // Déjà foncée : inchangée ; claire : assombrie en gardant sa teinte
+        let blue = Color32::from_rgb(37, 99, 235);
+        assert_eq!(deep(blue), blue);
+        let y = deep(Color32::from_rgb(255, 230, 0));
+        assert!(luminance(y) <= 0.42 + 1e-3);
+        assert!(y.r() >= y.g() && y.g() > y.b(), "toujours jaune : {y:?}");
+        assert!(luminance(deep(Color32::WHITE)) <= 0.42 + 1e-3);
+        assert_eq!(deep(Color32::BLACK), Color32::BLACK);
     }
 }

@@ -1140,7 +1140,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         for (i, path) in self.attach.iter().enumerate() {
                             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string());
-                            egui::Frame::new().fill(Color32::from_white_alpha(8)).stroke(Stroke::new(1.0, p.line_strong)).corner_radius(8).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 4 }).show(ui, |ui| {
+                            egui::Frame::new().fill(p.tint(8)).stroke(Stroke::new(1.0, p.line_strong)).corner_radius(8).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 4 }).show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(RichText::new(&name).color(p.text)).on_hover_text(path.display().to_string());
                                 if path.is_dir() {
@@ -1160,7 +1160,7 @@ impl App {
             let rect = zone.response.rect;
             let empty_click = self.attach.is_empty() && ui.interact(rect, egui::Id::unique("zone-pj"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
             let lit = hovering;
-            ui.painter().rect_filled(rect, 12.0, if lit { with_alpha(p.accent, 14) } else { Color32::from_white_alpha(3) });
+            ui.painter().rect_filled(rect, 12.0, if lit { with_alpha(p.accent, 14) } else { p.tint(3) });
             let color = if lit { p.accent } else { p.line_strong };
             let r = rect.shrink(0.5);
             for w in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()].windows(2) {
@@ -1208,7 +1208,7 @@ impl App {
         ui.horizontal(|ui| {
             // Enveloppe
             let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-            ui.painter().circle_filled(rect.center(), 16.0, Color32::from_white_alpha(8));
+            ui.painter().circle_filled(rect.center(), 16.0, p.tint(8));
             ui.painter().circle_stroke(rect.center(), 15.5, Stroke::new(1.0, p.line_strong));
             let env = egui::Rect::from_center_size(rect.center(), vec2(15.0, 11.0));
             let stroke = Stroke::new(1.3, p.accent);
@@ -1266,7 +1266,7 @@ impl App {
         });
         ui.add_space(4.0);
         for x in items {
-            egui::Frame::new().fill(Color32::from_white_alpha(4)).stroke(Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(10).show(ui, |ui| {
+            egui::Frame::new().fill(p.tint(4)).stroke(Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(10).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.transfer_card(ui, v, x);
             });
@@ -1324,7 +1324,7 @@ impl App {
         ui.horizontal(|ui| {
             // Pastille de direction
             let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-            ui.painter().circle_filled(rect.center(), 16.0, Color32::from_white_alpha(8));
+            ui.painter().circle_filled(rect.center(), 16.0, p.tint(8));
             ui.painter().circle_stroke(rect.center(), 15.5, Stroke::new(1.0, p.line_strong));
             let arrow = if t.dir == Dir::Out { "↑" } else { "↓" };
             let size_text = match t.folder {
@@ -1608,9 +1608,9 @@ impl App {
         {
             let painter = ui.painter();
             if sel {
-                painter.rect_filled(rect, 10.0, Color32::from_white_alpha(14));
+                painter.rect_filled(rect, 10.0, p.tint(14));
             } else if hovered {
-                painter.rect_filled(rect, 10.0, Color32::from_white_alpha(8));
+                painter.rect_filled(rect, 10.0, p.tint(8));
             }
         }
         let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
@@ -1925,7 +1925,7 @@ impl App {
                     for h in &list[range] {
                         ui.allocate_ui_with_layout(vec2(ui.available_width(), 50.0), Layout::left_to_right(Align::Center), |ui| {
                             let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 14.0, Color32::from_white_alpha(8));
+                            ui.painter().circle_filled(rect.center(), 14.0, p.tint(8));
                             let arrow_color = if h.ok { p.accent } else { p.muted };
                             ui.painter().text(rect.center(), Align2::CENTER_CENTER, if h.incoming { "↓" } else { "↑" }, title_font(13.0), arrow_color);
                             ui.vertical(|ui| {
@@ -2632,24 +2632,24 @@ fn rgb(c: [u8; 3]) -> Color32 {
 fn appearance(ui: &mut egui::Ui, p: &Palette, s: &mut Settings, editor: &mut Option<HaloEditor>) {
     ui.add_space(2.0);
     let gap = 12.0;
-    let w = ((ui.available_width() - gap) / 2.0).floor();
+    let w = ((ui.available_width() - gap * 2.0) / 3.0).floor();
     let (hp, hs) = match s.look.custom_theme() {
         Some(t) => theme::custom_scene(&t.halos),
         None => theme::preset(s.theme),
     };
     let (cp, cs) = theme::resolve(s.theme, &tf_core::Look { mode: LookMode::Couleur, ..s.look.clone() });
+    let (lp, ls) = theme::resolve(s.theme, &tf_core::Look { mode: LookMode::Clair, ..s.look.clone() });
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        if mode_card(ui, p, w, &hs, hp.accent, tr("Halos"), s.look.mode == LookMode::Halos).clicked() {
-            s.look.mode = LookMode::Halos;
-        }
-        if mode_card(ui, p, w, &cs, cp.accent, tr("Couleur"), s.look.mode == LookMode::Couleur).clicked() {
-            s.look.mode = LookMode::Couleur;
+        for (mode, (mp, ms), name) in [(LookMode::Halos, (hp, &hs), tr("Halos")), (LookMode::Couleur, (cp, &cs), tr("Couleur")), (LookMode::Clair, (lp, &ls), tr("Clair"))] {
+            if mode_card(ui, p, w, ms, mp.accent, name, s.look.mode == mode).clicked() {
+                s.look.mode = mode;
+            }
         }
     });
     ui.add_space(14.0);
 
-    if s.look.mode == LookMode::Couleur {
+    if matches!(s.look.mode, LookMode::Couleur | LookMode::Clair) {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().slider_width = 170.0;
             let mut c = rgb(s.look.color);
@@ -2730,7 +2730,7 @@ fn mode_card(ui: &mut egui::Ui, p: &Palette, w: f32, scene: &Scene, accent: Colo
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let preview = egui::Rect::from_min_size(rect.min, vec2(w, 84.0));
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 12.0, Color32::from_white_alpha(if resp.hovered() { 10 } else { 5 }));
+    painter.rect_filled(rect, 12.0, p.tint(if resp.hovered() { 10 } else { 5 }));
     theme::paint_scene(&ui.painter_at(preview.shrink(1.0)), preview.shrink(1.0), scene, false);
     // Un bouton factice : la couleur des boutons
     let b = egui::Rect::from_center_size(preview.center(), vec2(64.0, 20.0));
@@ -2809,7 +2809,7 @@ fn tab_button(ui: &mut egui::Ui, p: &Palette, text: &str, selected: bool) -> egu
         painter.rect_filled(rect, 8.0, with_alpha(p.accent, 30));
         painter.line_segment([rect.left_bottom() + vec2(12.0, -1.5), rect.right_bottom() + vec2(-12.0, -1.5)], Stroke::new(2.0, p.accent));
     } else if resp.hovered() {
-        painter.rect_filled(rect, 8.0, Color32::from_white_alpha(8));
+        painter.rect_filled(rect, 8.0, p.tint(8));
     }
     painter.galley(rect.center() - galley.size() / 2.0, galley, color);
     resp
@@ -2905,11 +2905,11 @@ fn recipient_chip(ui: &mut egui::Ui, p: &Palette, f: Option<&FriendView>, more: 
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter();
     let hovered = resp.hovered();
-    painter.rect_filled(rect, 21.0, Color32::from_white_alpha(if hovered { 14 } else { 7 }));
+    painter.rect_filled(rect, 21.0, p.tint(if hovered { 14 } else { 7 }));
     painter.rect_stroke(rect, 21.0, Stroke::new(1.0, if f.is_none() { with_alpha(p.accent, 120) } else { p.line_strong }), StrokeKind::Inside);
     if let Some(f) = f {
         let c = pos2(rect.left() + 21.0, rect.center().y);
-        painter.circle_filled(c, 14.0, Color32::from_white_alpha(12));
+        painter.circle_filled(c, 14.0, p.tint(12));
         let initial = f.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
         painter.text(c, Align2::CENTER_CENTER, initial, title_font(13.0), p.text);
         let dot = c + vec2(10.0, 10.0);
@@ -2957,7 +2957,7 @@ fn icon_button(ui: &mut egui::Ui, p: &Palette, active: bool, badge: usize, draw:
     let painter = ui.painter();
     let hovered = resp.hovered();
     if active || hovered {
-        painter.rect_filled(rect, 10.0, Color32::from_white_alpha(if active { 16 } else { 10 }));
+        painter.rect_filled(rect, 10.0, p.tint(if active { 16 } else { 10 }));
     }
     draw(painter, rect.center(), if active || hovered { p.text } else { p.muted });
     if badge > 0 {
@@ -2972,7 +2972,7 @@ fn friends_button(ui: &mut egui::Ui, p: &Palette, active: bool, badge: usize) ->
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 50.0, 38.0), Sense::click());
     let painter = ui.painter();
     let hovered = resp.hovered();
-    let fill = if active { Color32::from_white_alpha(18) } else if hovered { Color32::from_white_alpha(12) } else { Color32::from_white_alpha(6) };
+    let fill = if active { p.tint(18) } else if hovered { p.tint(12) } else { p.tint(6) };
     painter.rect_filled(rect, 10.0, fill);
     painter.rect_stroke(rect, 10.0, Stroke::new(1.0, if active { with_alpha(p.accent, 120) } else { p.line }), StrokeKind::Inside);
     let color = if active || hovered { p.text } else { mix_text(p) };
@@ -3208,7 +3208,7 @@ fn presence_row(ui: &mut egui::Ui, p: &Palette, presence: Presence, current: boo
     if current {
         painter.rect_filled(rect, 8.0, with_alpha(p.accent, 26));
     } else if resp.hovered() {
-        painter.rect_filled(rect, 8.0, Color32::from_white_alpha(10));
+        painter.rect_filled(rect, 8.0, p.tint(10));
     }
     let c = pos2(rect.left() + 18.0, rect.center().y);
     let dot = match presence {
@@ -3218,7 +3218,7 @@ fn presence_row(ui: &mut egui::Ui, p: &Palette, presence: Presence, current: boo
         Presence::Invisible => Dot::Offline,
     };
     // Pastille un peu plus grande que sur les avatars
-    painter.circle_filled(c, 7.5, Color32::from_white_alpha(6));
+    painter.circle_filled(c, 7.5, p.tint(6));
     theme::status_dot(painter, p, c, dot);
     let x = rect.left() + 36.0;
     if desc.is_empty() {

@@ -119,6 +119,8 @@ pub enum LookMode {
     Halos,
     /// Une seule couleur, qui teinte le fond et les boutons
     Couleur,
+    /// Fond clair, texte foncé ; la couleur choisie pour les boutons
+    Clair,
 }
 
 /// Un halo posé par l'utilisateur : position en fraction de la fenêtre,
@@ -711,6 +713,21 @@ mod tests {
         std::fs::write(d.join("etat.json"), r#"{"port": 2, "outbox": {"a": 1}}"#).unwrap();
         let st3 = State::load(&d);
         assert_eq!((st3.port, st3.outbox.len()), (2, 0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mode_clair_enregistre() {
+        let d = temp("clair");
+        let mut s = Settings::default();
+        s.look.mode = LookMode::Clair;
+        s.look.color = [1, 2, 3];
+        s.save(&d).unwrap();
+        let back = Settings::load(&d);
+        assert_eq!(back.look.mode, LookMode::Clair);
+        assert_eq!(back.look.color, [1, 2, 3]);
+        assert_ne!(LookMode::Clair, LookMode::Couleur);
+        assert_eq!(LookMode::default(), LookMode::Halos);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

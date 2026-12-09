@@ -291,6 +291,26 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     alice.send(Cmd::SaveSettings(col.clone()));
     std::thread::sleep(Duration::from_millis(700));
     shot("apparence-5-couleur-app.png");
+    // Thème clair : réglage, puis toute l'application (écran principal, amis, message)
+    let mut light = mine.clone();
+    light.look.mode = LookMode::Clair;
+    light.look.color = [37, 99, 235];
+    set(&|s| s.settings = Some(true));
+    set(&|s| s.appearance = Some(light.clone()));
+    std::thread::sleep(Duration::from_millis(700));
+    shot("clair-1-reglage.png");
+    set(&|s| s.settings = Some(false));
+    alice.send(Cmd::SaveSettings(light.clone()));
+    std::thread::sleep(Duration::from_millis(700));
+    shot("clair-2-principal.png");
+    set(&|s| s.friends = Some((true, false)));
+    std::thread::sleep(Duration::from_millis(700));
+    shot("clair-3-amis.png");
+    set(&|s| s.friends = Some((false, false)));
+    set(&|s| s.panel = Some("supprimer:bob".to_string()));
+    std::thread::sleep(Duration::from_millis(700));
+    shot("clair-4-confirmation.png");
+    set(&|s| s.panel = Some("rien".to_string()));
     alice.send(Cmd::SaveSettings(base.clone()));
     std::thread::sleep(Duration::from_millis(400));
 

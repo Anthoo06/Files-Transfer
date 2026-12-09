@@ -322,6 +322,7 @@ static STRINGS: &[Entry] = &[
     ["Enregistrer", "Save", "Guardar", "保存"],
     ["Halos", "Halos", "Halos", "光晕"],
     ["Couleur", "Color", "Color", "纯色"],
+    ["Clair", "Light", "Claro", "浅色"],
     ["Modifier ce thème", "Edit this theme", "Editar este tema", "编辑此主题"],
     ["Supprimer ce thème", "Delete this theme", "Eliminar este tema", "删除此主题"],
     ["Personnaliser", "Customize", "Personalizar", "自定义"],
