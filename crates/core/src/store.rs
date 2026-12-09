@@ -45,6 +45,8 @@ pub struct Settings {
     pub download_dir: PathBuf,
     /// Durée de validité des liens d'ami (heures)
     pub invite_hours: u32,
+    /// Lien d'ami à usage unique : il ne sert plus une fois la demande acceptée
+    pub single_use_links: bool,
     /// Ouvrir le dossier quand un fichier est reçu
     pub open_when_done: bool,
     pub theme: Theme,
@@ -54,8 +56,59 @@ pub struct Settings {
     pub notifications: bool,
     /// Lancer l'application à l'ouverture de la session Windows
     pub start_with_windows: bool,
+    /// « Envoyer avec SendDirect » dans le clic droit de l'Explorateur
+    pub context_menu: bool,
     /// Apparence : halos (prêts ou personnels) ou une couleur pour toute l'application
     pub look: Look,
+    /// Langue de l'interface (aucune : celle de Windows)
+    pub language: Option<crate::i18n::Lang>,
+    /// Statut montré aux amis (comme sur une messagerie)
+    pub presence: Presence,
+}
+
+/// Statut choisi par l'utilisateur, vu par ses amis.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub enum Presence {
+    #[default]
+    Online,
+    /// Pas devant l'écran
+    Away,
+    /// Ne pas déranger : pas de notification ni de clignotement
+    Busy,
+    /// Vu hors ligne par les amis (tout fonctionne quand même)
+    Invisible,
+}
+
+impl Presence {
+    pub const ALL: [Presence; 4] = [Presence::Online, Presence::Away, Presence::Busy, Presence::Invisible];
+
+    /// Statut montré : « En ligne » devient « Absent » quand le PC n'est plus utilisé
+    /// (les autres statuts, choisis exprès, restent tels quels).
+    pub fn shown(self, idle: bool) -> Presence {
+        if idle && self == Presence::Online {
+            Presence::Away
+        } else {
+            self
+        }
+    }
+
+    /// Nom (en français : traduit à l'affichage).
+    pub fn label(self) -> &'static str {
+        match self {
+            Presence::Online => "En ligne",
+            Presence::Away => "Absent",
+            Presence::Busy => "Ne pas déranger",
+            Presence::Invisible => "Invisible",
+        }
+    }
+
+    pub fn code(self) -> u64 {
+        self as u64
+    }
+
+    pub fn from_code(c: u64) -> Option<Presence> {
+        Presence::ALL.get(c as usize).copied()
+    }
 }
 
 /// Les deux façons d'habiller l'application.
@@ -131,12 +184,16 @@ impl Default for Settings {
             ask_each_time: false,
             download_dir: dl,
             invite_hours: 72,
+            single_use_links: true,
             open_when_done: false,
             theme: Theme::Horizon,
             local_only: false,
             notifications: true,
             start_with_windows: false,
+            context_menu: true,
             look: Look::default(),
+            language: None,
+            presence: Presence::Online,
         }
     }
 }
@@ -319,6 +376,9 @@ pub struct RequestIn {
     pub name: String,
     #[serde(default)]
     pub addr: PeerAddr,
+    /// Lien d'ami utilisé (hexadécimal) : retiré à l'acceptation s'il est à usage unique
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -432,5 +492,177 @@ impl State {
 
     pub fn save(&self, dir: &Path) -> Result<()> {
         write_atomic(&dir.join("etat.json"), &serde_json::to_vec_pretty(self)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tf-store-{tag}-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn statut() {
+        assert_eq!(Presence::default(), Presence::Online);
+        assert_eq!(Presence::Online.shown(true), Presence::Away);
+        for p in Presence::ALL {
+            assert_eq!(p.shown(false), p, "pas d'absence : statut inchangé");
+            assert_eq!(Presence::from_code(p.code()), Some(p));
+            assert!(!p.label().is_empty());
+        }
+        for p in [Presence::Away, Presence::Busy, Presence::Invisible] {
+            assert_eq!(p.shown(true), p, "statut choisi exprès : gardé");
+        }
+        assert_eq!(Presence::from_code(4), None);
+        assert_eq!(Presence::from_code(u64::MAX), None);
+        let codes: std::collections::HashSet<u64> = Presence::ALL.iter().map(|p| p.code()).collect();
+        assert_eq!(codes.len(), Presence::ALL.len());
+    }
+
+    #[test]
+    fn reglages_par_defaut() {
+        let s = Settings::default();
+        assert!(s.download_dir.is_absolute(), "jamais un chemin relatif : {}", s.download_dir.display());
+        assert!(s.download_dir.ends_with("Transfert Fichier"));
+        assert_eq!(s.invite_hours, 72);
+        assert!(s.single_use_links && s.context_menu && s.notifications);
+        assert!(!s.ask_each_time && !s.local_only && !s.start_with_windows && !s.open_when_done);
+        assert_eq!(s.presence, Presence::Online);
+        assert_eq!(s.language, None);
+        assert_eq!(s.look, Look::default());
+        assert!(default_config_dir().is_absolute());
+    }
+
+    #[test]
+    fn reglages_enregistres_puis_relus() {
+        let d = temp("reglages");
+        assert_eq!(Settings::load(&d), Settings::default(), "aucun fichier : réglages par défaut");
+        let mut s = Settings::default();
+        s.invite_hours = 5;
+        s.single_use_links = false;
+        s.presence = Presence::Busy;
+        s.theme = Theme::Galaxie;
+        s.language = Some(crate::i18n::Lang::Es);
+        s.look.saved.push(HaloTheme { name: "Mon thème".into(), halos: vec![Halo::default()] });
+        s.look.custom = Some(0);
+        s.save(&d).unwrap();
+        assert_eq!(Settings::load(&d), s);
+        assert!(!d.join("parametres.tmp").exists(), "pas de fichier temporaire oublié");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reglages_partiels_ou_anciens() {
+        let d = temp("anciens");
+        std::fs::write(d.join("parametres.json"), r#"{"invite_hours": 5, "theme": "Dark", "inconnu": 1}"#).unwrap();
+        let s = Settings::load(&d);
+        assert_eq!(s.invite_hours, 5);
+        assert_eq!(s.theme, Theme::Horizon, "ancien thème ramené au thème par défaut");
+        assert!(s.single_use_links && s.context_menu, "réglage absent : valeur par défaut");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn fichier_abime_mis_de_cote() {
+        let d = temp("abime");
+        std::fs::write(d.join("parametres.json"), b"{ pas du json").unwrap();
+        assert_eq!(Settings::load(&d), Settings::default());
+        assert!(!d.join("parametres.json").exists());
+        let kept: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(kept.iter().any(|n| n.starts_with("parametres.json.abime-")), "{kept:?}");
+        // L'état (amis) aussi : jamais écrasé sans copie
+        std::fs::write(d.join("etat.json"), b"\x00\x01").unwrap();
+        assert!(State::load(&d).friends.is_empty());
+        assert!(std::fs::read_dir(&d).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("etat.json.abime-")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ecriture_atomique() {
+        let d = temp("atomique");
+        let p = d.join("sous").join("dossier").join("f.json");
+        write_atomic(&p, b"un").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"un");
+        write_atomic(&p, b"deux").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"deux");
+        assert!(!p.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn theme_personnel() {
+        let mut l = Look::default();
+        assert!(l.custom_theme().is_none());
+        l.saved.push(HaloTheme { name: "A".into(), halos: vec![] });
+        l.custom = Some(0);
+        assert_eq!(l.custom_theme().unwrap().name, "A");
+        l.custom = Some(3);
+        assert!(l.custom_theme().is_none(), "thème supprimé depuis : ignoré");
+    }
+
+    #[test]
+    fn compte_etat_et_historique() {
+        let d = temp("etat");
+        assert!(Account::load(&d).is_none());
+        Account { name: "alice".into(), salt: "00".into(), identity: "ab".into() }.save(&d).unwrap();
+        let a = Account::load(&d).unwrap();
+        assert_eq!((a.name.as_str(), a.salt.as_str(), a.identity.as_str()), ("alice", "00", "ab"));
+
+        let mut st = State::default();
+        st.friends.push(Friend { id: "f1".into(), name: "Bob".into(), verified: true, addr: PeerAddr::default(), alias: Some("Bobby".into()) });
+        st.invites.push(Invite { token: "t".into(), expires: 9, created: 1 });
+        st.blocked_at.insert("x".into(), 42);
+        st.port = 4242;
+        st.save(&d).unwrap();
+        let back = State::load(&d);
+        assert_eq!(back.friends[0].alias.as_deref(), Some("Bobby"));
+        assert_eq!(back.invites[0].expires, 9);
+        assert_eq!(back.blocked_at.get("x"), Some(&42));
+        assert_eq!(back.port, 4242);
+
+        assert!(load_history(&d).is_empty());
+        let h = HistoryEntry { id: 1, at: 2, incoming: true, peer: "bob".into(), name: "a.txt".into(), size: 3, folder: None, ok: true, text: "Reçu".into(), path: None };
+        save_history(&d, &[h.clone(), h.clone()]).unwrap();
+        assert_eq!(load_history(&d), vec![h.clone(), h]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn etat_d_une_ancienne_version() {
+        let d = temp("ancien-etat");
+        // Champs ajoutés depuis (jeton de la demande, alias, port…) absents
+        let old = r#"{"friends":[{"id":"f","name":"Bob","verified":false}],
+            "requests_in":[{"id":"r","name":"Zoé"}],
+            "invites":[{"token":"t","expires":5}]}"#;
+        std::fs::write(d.join("etat.json"), old).unwrap();
+        let s = State::load(&d);
+        assert_eq!(s.friends[0].alias, None);
+        assert_eq!(s.requests_in[0].token, None);
+        assert_eq!(s.invites[0].created, 0);
+        assert_eq!(s.port, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_protegee_par_windows() {
+        let d = temp("session");
+        assert!(load_session(&d).is_none());
+        save_session(&d, &SavedSession { name: "alice".into(), secret: "abcd".into(), expires: 99 }).unwrap();
+        let raw = std::fs::read(d.join("session.dat")).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("abcd"), "la clé n'est pas lisible sur le disque");
+        let s = load_session(&d).unwrap();
+        assert_eq!((s.name.as_str(), s.secret.as_str(), s.expires), ("alice", "abcd", 99));
+        // Fichier remplacé par n'importe quoi : ignoré
+        std::fs::write(d.join("session.dat"), b"bidon").unwrap();
+        assert!(load_session(&d).is_none());
+        clear_session(&d);
+        assert!(!d.join("session.dat").exists());
+        clear_session(&d);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

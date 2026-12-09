@@ -5315,6 +5315,7 @@ dependencies = [
  "sha2 0.10.9",
  "tf-core",
  "tokio",
+ "windows",
  "windows-sys 0.59.0",
 ]
 

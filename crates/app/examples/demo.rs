@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tf_app::App;
-use tf_core::{Cmd, ConnState, Core, Dir, Halo, HaloTheme, LookMode, Model, Settings, Status, Theme};
+use tf_core::{Cmd, ConnState, Core, Dir, Halo, HaloTheme, LookMode, Model, Presence, Settings, Status, Theme};
 
 #[derive(Default)]
 struct Script {
@@ -24,6 +24,10 @@ struct Script {
     panel: Option<String>,
     friends: Option<(bool, bool)>,
     update: bool,
+    /// Choix du statut ouvert ou fermé
+    status: Option<bool>,
+    /// Message en cours d'écriture : titre, description, pièces jointes (`None` : vide)
+    text: Option<Option<(String, String, Vec<PathBuf>)>>,
     quit: bool,
 }
 
@@ -58,6 +62,12 @@ impl eframe::App for Demo {
             }
             if let Some(h) = s.editor.take() {
                 self.app.demo_editor(h);
+            }
+            if let Some(draft) = s.text.take() {
+                self.app.demo_text(draft);
+            }
+            if let Some(open) = s.status.take() {
+                self.app.demo_status_menu(open);
             }
             if let Some(panel) = s.panel.take() {
                 self.app.demo_panel(&panel);
@@ -210,11 +220,40 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     std::thread::sleep(Duration::from_millis(1800));
     shot("3-principal.png");
 
+    // Bob s'est mis « absent » : sa pastille et son statut changent chez alice
+    bob.send(Cmd::SetPresence(Presence::Away));
+    wait(&alice, "statut de bob", |m| m.friends.iter().any(|f| f.name == "bob" && f.presence == Presence::Away));
     set(&|s| s.friends = Some((true, true)));
     std::thread::sleep(Duration::from_millis(700));
     shot("4-amis.png");
     set(&|s| s.friends = Some((false, false)));
     std::thread::sleep(Duration::from_millis(400));
+    // Message reçu de bob avec deux pièces jointes, et un message prêt à partir vers bob et dina
+    let (p1, p2) = (files.join("IMG_2041.jpg"), files.join("IMG_2042.jpg"));
+    std::fs::write(&p1, vec![3u8; 3_200_000]).unwrap();
+    std::fs::write(&p2, vec![4u8; 2_900_000]).unwrap();
+    bob.send(Cmd::SendMessage {
+        to: "alice".into(),
+        title: "Photos de Lisbonne".into(),
+        body: "Les deux meilleures du dernier soir. Le reste de l'album : https://photos.exemple.fr/lisbonne-2026".into(),
+        paths: vec![p1.clone(), p2.clone()],
+    });
+    wait(&alice, "message reçu", |m| m.texts.iter().any(|t| t.items.len() == 2 && t.items.iter().all(|i| m.transfers.iter().any(|x| x.id == *i))));
+    set(&|s| s.select = Some("bob+dina".into()));
+    set(&|s| s.text = Some(Some(("Rendez-vous samedi".into(), "10 h devant la gare, j'ai mis le plan et les billets.".into(), vec![p1.clone(), files.join("Photos Lisbonne.zip")]))));
+    std::thread::sleep(Duration::from_millis(800));
+    shot("message-a-ecrire.png");
+    set(&|s| s.text = Some(None));
+    std::thread::sleep(Duration::from_millis(500));
+    shot("message-recu.png");
+    set(&|s| s.select = Some("bob".into()));
+    std::thread::sleep(Duration::from_millis(300));
+    // Choix du statut (clic sur son avatar)
+    set(&|s| s.status = Some(true));
+    std::thread::sleep(Duration::from_millis(600));
+    shot("statut-menu.png");
+    set(&|s| s.status = Some(false));
+    std::thread::sleep(Duration::from_millis(300));
 
     // Apparence : halos (prêts ou personnels) ou une couleur
     let halos = vec![
@@ -263,6 +302,15 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     }
     set(&|s| s.panel = Some("rien".to_string()));
     std::thread::sleep(Duration::from_millis(300));
+    // TF_DEMO_COURT : s'arrête là (captures de chaque langue)
+    if std::env::var_os("TF_DEMO_COURT").is_some() {
+        for c in [&bob, &chloe] {
+            c.send(Cmd::Shutdown);
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        set(&|s| s.quit = true);
+        return;
+    }
 
     set(&|s| s.update = true);
     std::thread::sleep(Duration::from_millis(500));

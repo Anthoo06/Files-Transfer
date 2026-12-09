@@ -1018,4 +1018,265 @@ mod tests {
         assert_eq!(p[5], root.join("a_ (2).txt"));
         assert!(p.iter().all(|x| x.starts_with(root)));
     }
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tf-fichiers-{tag}-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn noms_surs_cas_divers() {
+        assert_eq!(sanitize_name("été 中文 😀.txt"), "été 中文 😀.txt", "les noms ordinaires ne changent pas");
+        assert_eq!(sanitize_name("a\tb\u{0}c.txt"), "a_b_c.txt");
+        assert_eq!(sanitize_name("AUX"), "_AUX");
+        assert_eq!(sanitize_name("nul.tar.gz"), "_nul.tar.gz");
+        assert_eq!(sanitize_name("LPT9.doc"), "_LPT9.doc");
+        assert_eq!(sanitize_name("COM10.txt"), "COM10.txt");
+        assert_eq!(sanitize_name("CONSOLE.txt"), "CONSOLE.txt");
+        assert_eq!(sanitize_name("prn"), "_prn");
+        assert_eq!(sanitize_name("dossier/"), "fichier");
+        assert_eq!(sanitize_name("  rapport.pdf  "), "rapport.pdf");
+        assert_eq!(sanitize_name("x.TFPART"), "x.TFPART.bin");
+        // Nom très long : coupé, extension gardée
+        let long = format!("{}.pdf", "a".repeat(300));
+        let s = sanitize_name(&long);
+        assert!(s.ends_with(".pdf") && s.chars().count() <= 180, "{s}");
+        let long = format!("{}.{}", "a".repeat(300), "e".repeat(40));
+        let s = sanitize_name(&long);
+        assert!(s.ends_with(&format!(".{}", "e".repeat(20))) && s.chars().count() <= 180);
+        // Jamais de séparateur ni de caractère interdit
+        for raw in ["a/b", "a\\b", "a:b", "a*b", "a|b", "a\"b", "<>", "...", "a\u{202E}b"] {
+            let s = sanitize_name(raw);
+            assert!(!s.is_empty() && !s.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control()), "{raw:?} -> {s:?}");
+        }
+    }
+
+    #[test]
+    fn coupe_aux_octets() {
+        assert_eq!(truncate_bytes("abc", 0), "");
+        assert_eq!(truncate_bytes("abc", 10), "abc");
+        assert_eq!(truncate_bytes("é", 1), "");
+        assert_eq!(truncate_bytes("aé", 2), "a");
+        assert_eq!(truncate_bytes("😀😀", 5), "😀");
+        assert_eq!(truncate_bytes("", 3), "");
+    }
+
+    #[test]
+    fn noms_numerotes() {
+        assert_eq!(numbered("photo.jpg", false, 2), "photo (2).jpg");
+        assert_eq!(numbered("README", false, 3), "README (3)");
+        assert_eq!(numbered("v1.2", true, 2), "v1.2 (2)");
+        assert_eq!(numbered(".bashrc", false, 2), ".bashrc (2)");
+        assert_eq!(numbered("archive.tar.gz", false, 4), "archive.tar (4).gz");
+    }
+
+    #[test]
+    fn noms_libres_successifs() {
+        let d = temp("libres");
+        assert_eq!(unique_path(&d, "a.txt"), d.join("a.txt"));
+        for n in ["a.txt", "a (2).txt"] {
+            std::fs::write(d.join(n), b"").unwrap();
+        }
+        assert_eq!(unique_path(&d, "a.txt"), d.join("a (3).txt"));
+        std::fs::create_dir(d.join("dossier")).unwrap();
+        assert_eq!(unique_path_of(&d, "dossier", true), d.join("dossier (2)"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn fichiers_temporaires() {
+        let d = temp("part");
+        let dest = d.join("sous").join("film.mkv");
+        assert_eq!(part_path(&dest), d.join("sous").join("film.mkv.tfpart"));
+        reserve(&dest, false).unwrap();
+        assert!(part_path(&dest).is_file());
+        let folder = d.join("Vacances");
+        reserve(&folder, true).unwrap();
+        assert!(part_path(&folder).is_dir());
+        std::fs::write(part_path(&folder).join("x.jpg"), b"x").unwrap();
+        // Seuls nos propres fichiers temporaires sont supprimés
+        let other = d.join("important.doc");
+        std::fs::write(&other, b"x").unwrap();
+        remove_part(&other);
+        assert!(other.exists());
+        remove_part(&part_path(&dest));
+        remove_part(&part_path(&folder));
+        assert!(!part_path(&dest).exists() && !part_path(&folder).exists());
+        remove_part(&part_path(&dest));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn programmes_a_risque() {
+        for n in ["a.exe", "A.BAT", "x.Msi", "s.ps1", "doc.docm", "raccourci.lnk", "d.iso", "x.js", "x.hta", "x.reg", "lib.dll"] {
+            assert!(is_risky(n), "{n}");
+        }
+        for n in ["a.txt", "photo.jpeg", "doc.docx", "x.pdf", "x.zip", "sans-extension", ".exe", "exe", "x.exe.txt"] {
+            assert!(!is_risky(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn totaux_et_comptes() {
+        let mut big = entry(ROOT, "gros", false);
+        big.size = 5_000_000_000;
+        let m = Manifest { folder: true, mtime_ns: 0, entries: vec![entry(ROOT, "d", true), entry(0, "a", false), big, entry(0, "e", true)] };
+        m.validate().unwrap();
+        assert_eq!(m.total(), 5_000_000_001);
+        assert_eq!(m.counts(), (2, 2));
+        let empty = Manifest { folder: true, mtime_ns: 0, entries: vec![] };
+        empty.validate().unwrap();
+        assert_eq!((empty.total(), empty.counts()), (0, (0, 0)));
+    }
+
+    #[test]
+    fn listes_invalides() {
+        let single = |entries: Vec<Entry>| Manifest { folder: false, mtime_ns: 0, entries };
+        assert!(single(vec![entry(ROOT, "a", false)]).validate().is_ok());
+        assert!(single(vec![]).validate().is_err());
+        assert!(single(vec![entry(ROOT, "a", false), entry(ROOT, "b", false)]).validate().is_err());
+        assert!(single(vec![entry(ROOT, "d", true)]).validate().is_err());
+        let folder = |entries: Vec<Entry>| Manifest { folder: true, mtime_ns: 0, entries };
+        assert!(folder(vec![entry(ROOT, "", false)]).validate().is_err(), "nom vide");
+        assert!(folder(vec![entry(ROOT, &"n".repeat(1025), false)]).validate().is_err(), "nom trop long");
+        assert!(folder(vec![entry(0, "boucle", true)]).validate().is_err(), "son propre parent");
+        let mut d = entry(ROOT, "d", true);
+        d.size = 3;
+        assert!(folder(vec![d]).validate().is_err(), "dossier avec une taille");
+        let mut a = entry(ROOT, "a", false);
+        a.size = u64::MAX;
+        assert!(folder(vec![a.clone(), a]).validate().is_err(), "taille totale qui déborde");
+        // Arborescence trop profonde
+        let mut deep = vec![entry(ROOT, &"d".repeat(1000), true)];
+        for i in 0..4 {
+            deep.push(entry(i, &"d".repeat(1000), true));
+        }
+        assert!(folder(deep).validate().is_err(), "chemin trop long");
+        // Trop d'éléments
+        let many: Vec<Entry> = (0..=MAX_ENTRIES).map(|_| entry(ROOT, "f", false)).collect();
+        assert!(folder(many).validate().is_err());
+    }
+
+    #[test]
+    fn chemins_d_origine_et_d_ecriture() {
+        let root = Path::new("C:\\envoi\\Vacances");
+        let m = Manifest { folder: true, mtime_ns: 0, entries: vec![entry(ROOT, "jour1", true), entry(0, "a.jpg", false), entry(ROOT, "b.jpg", false)] };
+        assert_eq!(m.source_paths(root), vec![root.join("jour1"), root.join("jour1").join("a.jpg"), root.join("b.jpg")]);
+        let single = Manifest { folder: false, mtime_ns: 0, entries: vec![entry(ROOT, "x.txt", false)] };
+        assert_eq!(single.source_paths(Path::new("C:\\x.txt")), vec![PathBuf::from("C:\\x.txt")]);
+        assert_eq!(single.local_paths(Path::new("D:\\recu\\x.txt.tfpart")), vec![PathBuf::from("D:\\recu\\x.txt.tfpart")]);
+    }
+
+    #[test]
+    fn parcours_d_un_dossier() {
+        let d = temp("scan");
+        let root = d.join("Projet");
+        std::fs::create_dir_all(root.join("b").join("vide")).unwrap();
+        std::fs::write(root.join("b").join("z.txt"), b"12345").unwrap();
+        std::fs::write(root.join("a.txt"), b"abc").unwrap();
+        let (m, skipped) = scan(&root).unwrap();
+        assert_eq!(skipped, 0);
+        assert!(m.folder);
+        let names: Vec<&str> = m.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b", "vide", "z.txt"], "ordre alphabétique, dossier par dossier");
+        assert_eq!(m.total(), 8);
+        assert_eq!(m.counts(), (2, 2));
+        m.validate().unwrap();
+        let src = m.source_paths(&root);
+        assert_eq!(src[3], root.join("b").join("z.txt"));
+
+        let (one, _) = scan(&root.join("a.txt")).unwrap();
+        assert!(!one.folder && one.entries.len() == 1 && one.entries[0].size == 3);
+        assert!(scan(&d.join("absent")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn source_et_empreinte() {
+        let m = Manifest { folder: true, mtime_ns: 0, entries: vec![entry(ROOT, "d", true), entry(0, "f", false)] };
+        let s = Source::new(m.clone(), PathBuf::from("C:\\d")).unwrap();
+        assert_eq!(s.hash, digest(&s.bytes));
+        assert_eq!(s.folder(), Some((1, 1)));
+        let back = Source::from_bytes(s.bytes.clone(), PathBuf::new()).unwrap();
+        assert_eq!(back.manifest, m);
+        assert_eq!(back.hash, s.hash);
+        assert!(Source::from_bytes(vec![1, 2, 3], PathBuf::new()).is_err());
+        let bad = Manifest { folder: false, mtime_ns: 0, entries: vec![] };
+        assert!(Source::new(bad, PathBuf::new()).is_err());
+        let single = Source::new(Manifest { folder: false, mtime_ns: 0, entries: vec![entry(ROOT, "x", false)] }, PathBuf::new()).unwrap();
+        assert_eq!(single.folder(), None);
+        assert_eq!(digest(b"abc"), digest(b"abc"));
+        assert_ne!(digest(b"abc"), digest(b"abd"));
+    }
+
+    #[test]
+    fn position_de_reprise() {
+        let d = temp("reprise");
+        let mut a = entry(ROOT, "a", false);
+        a.size = 10;
+        let mut b = entry(ROOT, "b", false);
+        b.size = 20;
+        let m = Manifest { folder: true, mtime_ns: 0, entries: vec![a, entry(ROOT, "dir", true), b] };
+        let locals = m.local_paths(&d);
+        assert_eq!(resume_offset(&m, &locals), 0, "rien d'écrit");
+        std::fs::write(&locals[0], vec![0u8; 4]).unwrap();
+        assert_eq!(resume_offset(&m, &locals), 4, "premier fichier à moitié");
+        std::fs::write(&locals[0], vec![0u8; 10]).unwrap();
+        assert_eq!(resume_offset(&m, &locals), 10);
+        std::fs::write(&locals[2], vec![0u8; 7]).unwrap();
+        assert_eq!(resume_offset(&m, &locals), 17);
+        std::fs::write(&locals[2], vec![0u8; 20]).unwrap();
+        assert_eq!(resume_offset(&m, &locals), 30, "tout est là");
+        std::fs::write(&locals[2], vec![0u8; 25]).unwrap();
+        assert_eq!(resume_offset(&m, &locals), 10, "fichier plus grand que prévu : repris à son début");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn copie_de_la_liste() {
+        let d = temp("sidecar");
+        let s = Source::new(Manifest { folder: false, mtime_ns: 0, entries: vec![entry(ROOT, "x", false)] }, PathBuf::new()).unwrap();
+        let p = d.join("liste.bin");
+        assert!(load_sidecar(&p, &s.hash).is_none(), "absente");
+        std::fs::write(&p, &s.bytes).unwrap();
+        assert_eq!(load_sidecar(&p, &s.hash), Some(s.manifest.clone()));
+        assert!(load_sidecar(&p, &[0; 32]).is_none(), "autre empreinte");
+        std::fs::write(&p, b"abime").unwrap();
+        assert!(load_sidecar(&p, &digest(b"abime")).is_none(), "contenu illisible");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn disque_plein_variantes() {
+        for code in [39, 112, 1295] {
+            assert!(is_disk_full(&std::io::Error::from_raw_os_error(code).into()), "{code}");
+        }
+        assert!(is_disk_full(&std::io::Error::from(std::io::ErrorKind::StorageFull).into()));
+        assert!(!is_disk_full(&std::io::Error::from(std::io::ErrorKind::NotFound).into()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn espace_libre() {
+        let d = temp("libre");
+        assert!(free_space(&d).is_some_and(|f| f > 0));
+        assert!(free_space(&d.join("pas").join("encore")).is_some(), "dossier pas encore créé : son parent");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn arret_demande() {
+        let s = Stop::default();
+        assert!(!s.any());
+        s.halt.store(true, Ordering::SeqCst);
+        assert!(s.any());
+        s.reset();
+        assert!(!s.any());
+        s.cancel.store(true, Ordering::SeqCst);
+        let copy = s.clone();
+        assert!(copy.any(), "les copies partagent l'arrêt");
+        s.reset();
+        assert!(!copy.any());
+    }
 }

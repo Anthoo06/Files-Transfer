@@ -11,6 +11,7 @@
 //! - aucune donnée de fichier n'est acceptée avant l'acceptation du destinataire.
 
 pub mod files;
+pub mod i18n;
 pub mod journal;
 pub mod net;
 pub mod store;
@@ -32,7 +33,8 @@ use tokio::time::timeout;
 
 use files::{RecvEnd, SendEnd};
 use net::{id_hex, parse_id, Msg};
-pub use store::{Halo, HaloTheme, HistoryEntry, Look, LookMode, Settings, Theme};
+pub use i18n::Lang;
+pub use store::{Halo, HaloTheme, HistoryEntry, Look, LookMode, Presence, Settings, Theme};
 use store::{Account, Friend, Invite, RequestIn, RequestOut, SavedIn, SavedOut, SavedSession, State};
 
 /// Durée de « Rester connecté ».
@@ -65,13 +67,32 @@ pub enum KeyStatus {
     Trusted,
 }
 
+/// Message échangé avec un ami, comme un mail : titre, description et pièces jointes
+/// (gardé tant que l'application est ouverte).
+#[derive(Clone, Debug)]
+pub struct TextView {
+    pub id: u64,
+    /// Ami qui l'a envoyé ou qui le reçoit
+    pub peer: String,
+    pub title: String,
+    /// Description
+    pub text: String,
+    /// Pièces jointes : envois de fichiers ou dossiers (voir `Model::transfers`)
+    pub items: Vec<TransferId>,
+    pub incoming: bool,
+    pub at: std::time::SystemTime,
+}
+
 #[derive(Clone, Debug)]
 pub struct FriendView {
     /// Identifiant stable (clé de l'appareil) : c'est lui qu'il faut donner aux commandes,
     /// le nom affiché pouvant changer
     pub id: String,
     pub name: String,
+    /// En ligne et pas invisible
     pub online: bool,
+    /// Statut choisi par l'ami (en ligne, absent, ne pas déranger)
+    pub presence: Presence,
     pub status: KeyStatus,
     pub safety: String,
     pub fingerprint: String,
@@ -185,11 +206,16 @@ pub struct Model {
     /// Une demande est arrivée : l'interface attire l'attention
     pub attention: bool,
     /// Notifications à montrer (titre, texte) : proposition d'envoi, demande d'ami
-    pub alerts: Vec<(String, String)>,
+    /// (titre, texte, proposition d'envoi à accepter ou refuser depuis la notification)
+    pub alerts: Vec<(String, String, Option<TransferId>)>,
+    /// PC inutilisé : « En ligne » est montré « Absent » (voir [`Presence::shown`])
+    pub idle: bool,
     /// Transferts terminés, du plus récent au plus ancien (gardés d'une fois sur l'autre)
     pub history: Vec<HistoryEntry>,
     /// Fichiers tout juste reçus (pour « ouvrir le dossier »)
     pub just_received: Vec<PathBuf>,
+    /// Textes et liens envoyés ou reçus (du plus ancien au plus récent)
+    pub texts: Vec<TextView>,
     /// Le cœur s'est arrêté sur une erreur grave : l'application doit redémarrer
     pub fatal: Option<String>,
 }
@@ -229,6 +255,17 @@ pub enum Cmd {
     ClearFinished,
     ClearHistory,
     SaveSettings(Settings),
+    /// Statut montré aux amis (enregistré et annoncé tout de suite)
+    SetPresence(Presence),
+    /// Message pour un ami : titre et description (facultatifs), pièces jointes
+    /// (fichiers ou dossiers, envoyés comme d'habitude). Un ami hors ligne le reçoit
+    /// à son retour (tant que l'application reste ouverte).
+    SendMessage { to: String, title: String, body: String, paths: Vec<PathBuf> },
+    /// Retire un message de la liste
+    DismissText(u64),
+    /// PC inutilisé depuis un moment (ou de nouveau utilisé) : « En ligne » devient
+    /// « Absent » pour les amis, sans rien enregistrer
+    SetIdle(bool),
     Shutdown,
 }
 
@@ -261,8 +298,10 @@ impl Core {
             settings: settings.clone(),
             attention: false,
             alerts: vec![],
+            idle: false,
             history: vec![],
             just_received: vec![],
+            texts: vec![],
             fatal: None,
         }));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -475,6 +514,18 @@ struct Actor {
     /// Envois annulés pendant que l'ami était hors ligne : il l'apprend à son retour
     /// (sinon la proposition resterait affichée chez lui comme si de rien n'était)
     undelivered: HashMap<EndpointId, Vec<TransferId>>,
+    /// Statut annoncé par chaque ami connecté
+    presence: HashMap<EndpointId, Presence>,
+    /// PC inutilisé (absent automatique)
+    idle: bool,
+    /// Lien d'ami affiché (jeton en hexadécimal)
+    shown_invite: Option<String>,
+    /// Message en cours de réception, par ami
+    letter_in: HashMap<EndpointId, Option<net::Partial>>,
+    /// Messages pour des amis hors ligne : envoyés à leur retour
+    outbox: HashMap<EndpointId, Vec<net::Letter>>,
+    /// Pièces jointes des messages reçus : leur proposition ne fait pas de notification à part
+    letter_items: HashSet<TransferId>,
 }
 
 /// Lance une tâche et appelle `done` avec son résultat, même si elle plante
@@ -550,6 +601,12 @@ impl Actor {
             preparing: HashSet::new(),
             nudged: Instant::now(),
             undelivered: HashMap::new(),
+            presence: HashMap::new(),
+            idle: false,
+            shown_invite: None,
+            letter_in: HashMap::new(),
+            outbox: HashMap::new(),
+            letter_items: HashSet::new(),
         }
     }
 
@@ -683,6 +740,33 @@ impl Actor {
     }
 
     /// Met à jour la liste d'amis et de demandes affichée.
+    fn add_text(&mut self, peer: &str, l: net::Letter, incoming: bool) {
+        let t = TextView { id: rand::random(), peer: peer.to_string(), title: l.title, text: l.body, items: l.items, incoming, at: std::time::SystemTime::now() };
+        self.model(|m| {
+            m.texts.push(t);
+            if m.texts.len() > 50 {
+                m.texts.remove(0);
+            }
+        });
+    }
+
+    /// Statut vu par les amis.
+    fn shown_presence(&self) -> Presence {
+        self.settings.presence.shown(self.idle)
+    }
+
+    /// Annonce le statut à tous les amis connectés, s'il a changé depuis `before`.
+    fn announce_presence(&mut self, before: Presence) {
+        let now = self.shown_presence();
+        if now == before {
+            return;
+        }
+        let peers: Vec<EndpointId> = self.sessions.keys().copied().collect();
+        for peer in peers {
+            self.send_to(&peer, net::presence_msg(now));
+        }
+    }
+
     fn refresh_people(&mut self) {
         let Some(me) = self.me.as_ref() else { return };
         let mine = *me.id.as_bytes();
@@ -716,10 +800,12 @@ impl Actor {
             let base = if similar.is_some() { format!("{shown} ({})", &fp[..4.min(fp.len())]) } else { shown.clone() };
             let label = unique_label(&labels, &base, &fp);
             labels.insert(label.clone(), id);
+            let presence = self.presence.get(&id).copied().unwrap_or_default();
             friends.push(FriendView {
                 id: f.id.clone(),
                 name: label,
-                online: self.sessions.contains_key(&id),
+                online: self.sessions.contains_key(&id) && presence != Presence::Invisible,
+                presence,
                 status: if f.verified { KeyStatus::Verified } else { KeyStatus::Trusted },
                 safety: crypto::safety_number(&mine, id.as_bytes()),
                 fingerprint: crypto::group(&fp, 4, '-'),
@@ -1340,15 +1426,65 @@ impl Actor {
                 // Une réception annulée encore en cours d'écriture reste suivie : la fin de sa
                 // tâche supprime le fichier temporaire
                 self.ins.retain(|_, t| !t.status.is_final() || t.writing);
-                self.model(|m| m.transfers.retain(|t| !t.status.is_final()));
+                self.model(|m| {
+                    m.transfers.retain(|t| !t.status.is_final());
+                    // Un message dont une pièce jointe n'est pas terminée reste affiché
+                    let live: HashSet<TransferId> = m.transfers.iter().map(|t| t.id).collect();
+                    m.texts.retain(|t| t.items.iter().any(|i| live.contains(i)));
+                });
             }
-            Cmd::SaveSettings(s) => {
+            Cmd::SaveSettings(mut s) => {
+                // Le statut se règle à part (la fenêtre des paramètres a pu être ouverte avant)
+                s.presence = self.settings.presence;
                 self.settings = s;
                 if let Err(e) = self.settings.save(&self.dir) {
                     self.notice(format!("Paramètres non enregistrés : {e}"), true);
                 }
                 let st = self.settings.clone();
                 self.model(|m| m.settings = st);
+            }
+            Cmd::SetPresence(p) => {
+                let before = self.shown_presence();
+                self.settings.presence = p;
+                if let Err(e) = self.settings.save(&self.dir) {
+                    self.notice(format!("Paramètres non enregistrés : {e}"), true);
+                }
+                let st = self.settings.clone();
+                self.model(|m| m.settings = st);
+                self.announce_presence(before);
+            }
+            Cmd::SendMessage { to, title, body, paths } => {
+                let letter = net::Letter { title, body, items: Vec::new() }.cleaned();
+                if letter.is_empty() && paths.is_empty() {
+                    return;
+                }
+                let Some(peer) = self.resolve_friend(&to) else {
+                    self.notice("Cet ami n'est plus dans votre liste", true);
+                    return;
+                };
+                let label = self.friend_label(&peer);
+                // Pièces jointes : envoyées comme d'habitude (le message part avant leur
+                // proposition, qui attend la préparation de la liste des fichiers)
+                let items = match self.send_files(&to, paths) {
+                    Ok(ids) => ids,
+                    Err(e) => return self.notice(e.to_string(), true),
+                };
+                if letter.title.is_empty() && letter.body.is_empty() {
+                    return; // De simples fichiers
+                }
+                let letter = net::Letter { items, ..letter };
+                if !self.send_letter(&peer, &letter) {
+                    self.outbox.entry(peer).or_default().push(letter.clone());
+                    self.notice(format!("{label} est hors ligne : le message partira dès son retour"), false);
+                }
+                self.add_text(&label, letter, false);
+            }
+            Cmd::DismissText(id) => self.model(|m| m.texts.retain(|t| t.id != id)),
+            Cmd::SetIdle(idle) => {
+                let before = self.shown_presence();
+                self.idle = idle;
+                self.model(|m| m.idle = idle);
+                self.announce_presence(before);
             }
             Cmd::Shutdown => {}
         }
@@ -1396,6 +1532,18 @@ impl Actor {
             self.state.friends.push(Friend { id: h, name: r.name.clone(), verified: false, addr: r.addr, alias: None });
             self.retry.remove(&id);
             self.notice(format!("{} est maintenant votre ami", r.name), false);
+            // Lien à usage unique : il a servi, plus personne d'autre ne peut l'utiliser
+            if let Some(t) = r.token.as_ref().filter(|_| self.settings.single_use_links) {
+                let before = self.state.invites.len();
+                self.state.invites.retain(|i| &i.token != t);
+                if self.state.invites.len() < before {
+                    if self.shown_invite.as_ref() == Some(t) {
+                        self.shown_invite = None;
+                        self.model(|m| m.invite = None);
+                    }
+                    self.notice("Votre lien d'ami a servi : il n'est plus valable", false);
+                }
+            }
         } else if !self.state.blocked.contains(&h) {
             self.state.blocked_at.insert(h.clone(), now_secs());
             self.state.blocked.push(h);
@@ -1486,13 +1634,21 @@ impl Actor {
         });
     }
 
-    fn send_files(&mut self, to: &str, paths: Vec<PathBuf>) -> Result<()> {
+    /// Envoie un message (en morceaux) à un ami connecté.
+    fn send_letter(&mut self, peer: &EndpointId, l: &net::Letter) -> bool {
+        self.sessions.contains_key(peer) && net::letter_msgs(l).into_iter().all(|m| self.send_to(peer, m))
+    }
+
+    fn send_files(&mut self, to: &str, paths: Vec<PathBuf>) -> Result<Vec<TransferId>> {
         let peer = self.resolve_friend(to).ok_or_else(|| anyhow!("Cet ami n'est plus dans votre liste"))?;
         let to = &self.friend_label(&peer);
+        let mut ids = Vec::new();
         for path in paths {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dossier".into());
             let name = files::truncate_bytes(&name, 240);
-            let id: TransferId = rand::random();
+            // (Les tout derniers identifiants servent au statut et aux messages : voir net::RESERVED_BASE)
+            let id: TransferId = rand::random::<u64>() % net::RESERVED_BASE;
+            ids.push(id);
             // La liste des fichiers (parfois longue pour un gros dossier) est préparée à part
             self.model(|m| m.transfers.push(new_view(id, Dir::Out, to, &name, 0, Arc::default(), Status::Waiting, "Préparation…".into())));
             self.preparing.insert(id);
@@ -1504,7 +1660,7 @@ impl Actor {
                 let _ = tx.send(Ev::Scanned { gen, id, to: peer, path, result });
             });
         }
-        Ok(())
+        Ok(ids)
     }
 
     /// Liste des fichiers prête : l'envoi est proposé à l'ami.
@@ -1814,12 +1970,12 @@ impl Actor {
                     self.state.blocked.retain(|b| *b != h);
                     self.state.blocked_at.remove(&h);
                     let name = net::clean_name(&name);
-                    self.state.requests_in.push(RequestIn { id: h, name: name.clone(), addr });
+                    self.state.requests_in.push(RequestIn { id: h, name: name.clone(), addr, token: Some(hex::encode(token)) });
                     self.save_state();
                     self.refresh_people();
                     self.model(|m| {
                         m.attention = true;
-                        m.alerts.push((format!("{name} veut devenir votre ami"), "Ouvrez Transfert Fichier pour accepter ou refuser.".into()));
+                        m.alerts.push((format!("{name} veut devenir votre ami"), "Ouvrez SendDirect pour accepter ou refuser.".into(), None));
                     });
                     self.notice(format!("{name} veut devenir votre ami"), false);
                     Self::reply_and_close(conn, send, Msg::Pending);
@@ -1987,6 +2143,14 @@ impl Actor {
             ev3(NetEv::PeerGone { peer, sid });
         }));
         self.sessions.insert(peer, Session { sid, conn, tx, mine, tasks });
+        self.presence.remove(&peer);
+        // Notre statut, d'abord (avant toute proposition d'envoi)
+        self.send_to(&peer, net::presence_msg(self.shown_presence()));
+        self.letter_in.remove(&peer);
+        // Messages écrits pendant son absence : avant la proposition de leurs pièces jointes
+        for l in self.outbox.remove(&peer).unwrap_or_default() {
+            self.send_letter(&peer, &l);
+        }
         self.retry.remove(&peer);
         self.warned.remove(&peer);
         self.refresh_people();
@@ -2042,6 +2206,7 @@ impl Actor {
             return;
         }
         self.sessions.remove(&peer);
+        self.presence.remove(&peer);
         self.schedule_retry(peer, Some(Duration::from_secs(2)));
         self.refresh_people();
         let label = self.friend_label(&peer);
@@ -2083,6 +2248,30 @@ impl Actor {
 
     fn on_peer_msg(&mut self, peer: EndpointId, sid: u64, msg: Msg) {
         if self.sessions.get(&peer).is_none_or(|s| s.sid != sid) {
+            return;
+        }
+        if let Some(p) = net::presence_of(&msg) {
+            if self.presence.insert(peer, p) != Some(p) {
+                self.refresh_people();
+            }
+            return;
+        }
+        let slot = self.letter_in.entry(peer).or_default();
+        if let Some(done) = net::letter_part(slot, &msg) {
+            if let Some(l) = done.filter(|l| !l.is_empty()) {
+                let from = self.friend_label(&peer);
+                self.letter_items.extend(l.items.iter().copied());
+                let body = if !l.title.is_empty() { l.title.clone() } else { "Ouvrez SendDirect pour le lire.".into() };
+                self.add_text(&from, l, true);
+                self.notice(format!("{from} vous a envoyé un message"), false);
+                self.model(|m| {
+                    m.attention = true;
+                    m.alerts.push((format!("{from} vous a envoyé un message"), body, None));
+                    if m.alerts.len() > 10 {
+                        m.alerts.remove(0);
+                    }
+                });
+            }
             return;
         }
         let label = self.friend_label(&peer);
@@ -2153,16 +2342,22 @@ impl Actor {
                 };
                 let mut v = new_view(id, Dir::In, &label, &name, size, progress.clone(), Status::Incoming, format!("{label} veut vous envoyer {what}"));
                 v.folder = folder;
-                let alert = (format!("{label} veut vous envoyer {}", if folder.is_some() { "un dossier" } else { "un fichier" }), format!("« {name} » ({})", fmt_size(size)));
+                let alert = (format!("{label} veut vous envoyer {}", if folder.is_some() { "un dossier" } else { "un fichier" }), format!("« {name} » ({})", fmt_size(size)), Some(id));
+                let in_letter = self.letter_items.contains(&id);
                 self.model(|m| {
                     m.transfers.push(v);
                     m.attention = true;
-                    m.alerts.push(alert);
+                    // Pièce jointe d'un message : le message a déjà fait sa notification
+                    if !in_letter {
+                        m.alerts.push(alert);
+                    }
                     if m.alerts.len() > 10 {
                         m.alerts.remove(0);
                     }
                 });
-                self.notice(format!("{label} veut vous envoyer « {name} » ({})", fmt_size(size)), false);
+                if !in_letter {
+                    self.notice(format!("{label} veut vous envoyer « {name} » ({})", fmt_size(size)), false);
+                }
                 self.ins.insert(
                     id,
                     InT {
@@ -2505,7 +2700,10 @@ impl Actor {
                         }
                         let link = FriendLink { id: *me.id.as_bytes(), name: me.name.clone(), token, addr };
                         match link.encode() {
-                            Ok(l) => self.model(|m| m.invite = Some((l, expires))),
+                            Ok(l) => {
+                                self.shown_invite = Some(hex::encode(token));
+                                self.model(|m| m.invite = Some((l, expires)))
+                            }
                             Err(e) => self.notice(format!("Lien impossible à créer : {e}"), true),
                         }
                     }
@@ -2538,7 +2736,10 @@ fn new_view(id: TransferId, dir: Dir, peer: &str, name: &str, size: u64, progres
 }
 
 pub fn fmt_size(n: u64) -> String {
-    let units = ["o", "Ko", "Mo", "Go", "To"];
+    let lang = i18n::current();
+    let units = if lang == Lang::Fr { ["o", "Ko", "Mo", "Go", "To"] } else { ["B", "KB", "MB", "GB", "TB"] };
+    // Virgule décimale en français et en espagnol
+    let comma = matches!(lang, Lang::Fr | Lang::Es);
     let mut v = n as f64;
     let mut i = 0;
     // (Arrondi compris : 1 048 575 octets font « 1,0 Mo », pas « 1024 Ko »)
@@ -2547,10 +2748,14 @@ pub fn fmt_size(n: u64) -> String {
         i += 1;
     }
     if i == 0 {
-        format!("{n} o")
+        format!("{n} {}", units[0])
     } else if v < 9.95 {
-        // Virgule décimale à la française
-        format!("{v:.1} {}", units[i]).replace('.', ",")
+        let t = format!("{v:.1} {}", units[i]);
+        if comma {
+            t.replace('.', ",")
+        } else {
+            t
+        }
     } else {
         format!("{v:.0} {}", units[i])
     }
@@ -2561,15 +2766,20 @@ pub fn fmt_duration(secs: f64) -> String {
         return String::new();
     }
     let s = secs.round() as u64;
+    let (sec, min, hour, day) = match i18n::current() {
+        Lang::Fr => ("s", "min", "h", "j"),
+        Lang::En | Lang::Es => ("s", "min", "h", "d"),
+        Lang::Zh => ("秒", "分", "小时", "天"),
+    };
     if s < 60 {
-        format!("{s} s")
+        format!("{s} {sec}")
     } else if s < 3600 {
-        format!("{} min {} s", s / 60, s % 60)
+        format!("{} {min} {} {sec}", s / 60, s % 60)
     } else if s < 48 * 3600 {
-        format!("{} h {} min", s / 3600, (s % 3600) / 60)
+        format!("{} {hour} {} {min}", s / 3600, (s % 3600) / 60)
     } else {
         // « 71 h 59 min » se lit mal : en jours
-        format!("{} j {} h", s / 86_400, (s % 86_400) / 3600)
+        format!("{} {day} {} {hour}", s / 86_400, (s % 86_400) / 3600)
     }
 }
 
@@ -2588,5 +2798,98 @@ mod tests {
         assert_eq!(fmt_duration(65.0), "1 min 5 s");
         assert_eq!(fmt_duration(3.0 * 3600.0), "3 h 0 min");
         assert_eq!(fmt_duration(72.0 * 3600.0 - 60.0), "2 j 23 h");
+    }
+
+    #[test]
+    fn tailles_limites() {
+        assert_eq!(fmt_size(0), "0 o");
+        assert_eq!(fmt_size(1023), "1023 o");
+        assert_eq!(fmt_size(1024), "1,0 Ko");
+        assert_eq!(fmt_size(1024 * 1024 * 1024 * 1024), "1,0 To");
+        assert_eq!(fmt_size(u64::MAX), "16777216 To", "pas d'unité au-delà du To");
+        assert!(!fmt_size(999_999_999).contains('.'), "virgule en français");
+    }
+
+    #[test]
+    fn durees_limites() {
+        assert_eq!(fmt_duration(0.0), "0 s");
+        assert_eq!(fmt_duration(59.4), "59 s");
+        assert_eq!(fmt_duration(59.6), "1 min 0 s");
+        assert_eq!(fmt_duration(3599.0), "59 min 59 s");
+        assert_eq!(fmt_duration(48.0 * 3600.0 - 1.0), "47 h 59 min");
+        assert_eq!(fmt_duration(48.0 * 3600.0), "2 j 0 h");
+        assert_eq!(fmt_duration(-1.0), "");
+        assert_eq!(fmt_duration(f64::NAN), "");
+        assert_eq!(fmt_duration(f64::INFINITY), "");
+    }
+
+    #[test]
+    fn etats_des_transferts() {
+        let all = [
+            Status::Waiting,
+            Status::Incoming,
+            Status::Accepted,
+            Status::Transferring,
+            Status::Interrupted,
+            Status::Paused,
+            Status::Done,
+            Status::Declined,
+            Status::Cancelled,
+            Status::Failed,
+        ];
+        let finals: Vec<Status> = all.iter().copied().filter(|s| s.is_final()).collect();
+        assert_eq!(finals, [Status::Done, Status::Declined, Status::Cancelled, Status::Failed]);
+        assert_eq!(all.map(|s| s.stage()), [1, 1, 2, 3, 3, 3, 4, 0, 0, 0]);
+    }
+
+    #[test]
+    fn noms_de_compte() {
+        assert!(valid_name("Lucas"));
+        assert!(valid_name("Jean Pierre"));
+        assert!(valid_name("中文"));
+        assert!(valid_name(&"a".repeat(32)));
+        assert!(!valid_name("a"), "trop court");
+        assert!(!valid_name(&"a".repeat(33)), "trop long");
+        assert!(!valid_name(" Lucas"), "espace autour");
+        assert!(!valid_name("Jean  Pierre"), "espaces en trop");
+        assert!(!valid_name("bo\u{202E}b"), "caractère invisible");
+        assert!(!valid_name(""));
+    }
+
+    #[test]
+    fn noms_rendus_uniques() {
+        let id = iroh::SecretKey::generate().public();
+        let fp = "ABCDEFGHJKLMNPQR";
+        let mut taken = HashMap::new();
+        assert_eq!(unique_label(&taken, "Bob", fp), "Bob");
+        taken.insert("Bob".to_string(), id);
+        assert_eq!(unique_label(&taken, "Bob", fp), "Bob (ABCD)");
+        taken.insert("Bob (ABCD)".to_string(), id);
+        assert_eq!(unique_label(&taken, "Bob", fp), "Bob (ABCDEFGH)");
+        for n in ["Bob (ABCDEFGH)", "Bob (ABCDEFGHJKLM)", "Bob (ABCDEFGHJKLMNPQR)"] {
+            taken.insert(n.to_string(), id);
+        }
+        let last = unique_label(&taken, "Bob", fp);
+        assert!(!taken.contains_key(&last), "{last}");
+        // Empreinte courte : pas de panique
+        assert_eq!(unique_label(&HashMap::from([("A".to_string(), id)]), "A", "XY"), "A (XY)");
+    }
+
+    #[test]
+    fn texte_d_une_panique() {
+        let p = std::panic::catch_unwind(|| panic!("boum")).unwrap_err();
+        assert_eq!(panic_text(&*p), "boum");
+        let p = std::panic::catch_unwind(|| panic!("{} {}", "boum", 2)).unwrap_err();
+        assert_eq!(panic_text(&*p), "boum 2");
+        let p = std::panic::catch_unwind(|| std::panic::panic_any(42u8)).unwrap_err();
+        assert_eq!(panic_text(&*p), "erreur interne");
+    }
+
+    #[test]
+    fn vue_d_un_nouveau_transfert() {
+        let v = new_view(7, Dir::In, "bob", "a.txt", 10, Arc::default(), Status::Incoming, "texte".into());
+        assert_eq!((v.id, v.dir, v.peer.as_str(), v.name.as_str(), v.size, v.status), (7, Dir::In, "bob", "a.txt", 10, Status::Incoming));
+        assert!(v.path.is_none() && v.started.is_none() && v.folder.is_none() && !v.paused_me && !v.can_pause);
+        assert_eq!(v.progress.load(Ordering::Relaxed), 0);
     }
 }

@@ -12,7 +12,7 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Pos2, Rect, Response, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle, Ui,
     Vec2,
 };
-use tf_core::{Halo, Look, LookMode, Theme};
+use tf_core::{Halo, Look, LookMode, Presence, Theme};
 
 /// Police des titres et boutons (Segoe UI Semibold).
 pub fn title_font(size: f32) -> FontId {
@@ -224,7 +224,7 @@ pub fn preset_glows(theme: Theme, login: bool) -> Vec<Glow> {
 
 /// Nom affiché d'un thème.
 pub fn theme_name(t: Theme) -> &'static str {
-    match t {
+    tf_core::i18n::tr(match t {
         Theme::Horizon => "Horizon",
         Theme::Aurore => "Aurore",
         Theme::Crepuscule => "Crépuscule",
@@ -236,7 +236,7 @@ pub fn theme_name(t: Theme) -> &'static str {
         Theme::Neon => "Néon",
         Theme::Lagon => "Lagon",
         Theme::Galaxie => "Galaxie",
-    }
+    })
 }
 
 pub const THEMES: [Theme; 11] = [
@@ -275,6 +275,12 @@ pub fn install_fonts(ctx: &egui::Context) {
     if let Some(b) = load("segoeui.ttf") {
         fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(b)));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
+    }
+    // Chinois (et noms d'amis en écriture chinoise ou japonaise) : police de Windows, en dernier recours
+    if let Some(b) = ["msyh.ttc", "msyh.ttf", "simsun.ttc", "msjh.ttc"].iter().find_map(|f| load(f)) {
+        fonts.font_data.insert("cjk".into(), Arc::new(egui::FontData::from_owned(b)));
+        fonts.families.entry(FontFamily::Proportional).or_default().push("cjk".into());
+        fonts.families.entry(FontFamily::Monospace).or_default().push("cjk".into());
     }
     title.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
     fonts.families.insert(FontFamily::Name("titre".into()), title);
@@ -528,28 +534,75 @@ pub fn progress(ui: &mut Ui, p: &Palette, frac: f32, active: bool) {
     }
 }
 
-/// Point d'état : accent lumineux si en ligne, cercle gris sinon.
-pub fn status_dot(painter: &egui::Painter, p: &Palette, center: Pos2, online: bool) {
-    if online {
-        painter.add(glow(center, vec2(9.0, 9.0), with_alpha(p.accent, 110)));
-        painter.circle_filled(center, 4.0, p.accent);
-    } else {
-        painter.circle_stroke(center, 3.5, Stroke::new(1.0, p.muted));
+/// État montré par la pastille d'un avatar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dot {
+    Offline,
+    Online,
+    Away,
+    Busy,
+}
+
+impl Dot {
+    /// Pastille d'un ami (ou de soi) : hors ligne et invisible se ressemblent.
+    pub fn of(online: bool, presence: Presence) -> Dot {
+        match presence {
+            _ if !online => Dot::Offline,
+            Presence::Online => Dot::Online,
+            Presence::Away => Dot::Away,
+            Presence::Busy => Dot::Busy,
+            Presence::Invisible => Dot::Offline,
+        }
+    }
+}
+
+/// Couleur d'un statut (absent : ambre, ne pas déranger : rouge).
+pub fn presence_color(p: &Palette, presence: Presence) -> Color32 {
+    match presence {
+        Presence::Online => p.accent,
+        Presence::Away => Color32::from_rgb(250, 176, 5),
+        Presence::Busy => Color32::from_rgb(240, 71, 71),
+        Presence::Invisible => p.muted,
+    }
+}
+
+/// Point d'état : accent lumineux en ligne, lune ambre absent, rond rouge barré
+/// « ne pas déranger », cercle gris hors ligne (ou invisible).
+pub fn status_dot(painter: &egui::Painter, p: &Palette, center: Pos2, dot: Dot) {
+    match dot {
+        Dot::Online => {
+            painter.add(glow(center, vec2(9.0, 9.0), with_alpha(p.accent, 110)));
+            painter.circle_filled(center, 4.0, p.accent);
+        }
+        Dot::Away => {
+            let c = presence_color(p, Presence::Away);
+            painter.circle_filled(center, 4.2, c);
+            // Croissant : un disque couleur de fond mange le coin
+            painter.circle_filled(center + vec2(-2.0, -2.0), 2.7, p.bg);
+        }
+        Dot::Busy => {
+            let c = presence_color(p, Presence::Busy);
+            painter.circle_filled(center, 4.2, c);
+            painter.line_segment([center + vec2(-2.2, 0.0), center + vec2(2.2, 0.0)], Stroke::new(1.4, p.bg));
+        }
+        Dot::Offline => {
+            painter.circle_stroke(center, 3.5, Stroke::new(1.0, p.muted));
+        }
     }
 }
 
 /// Pastille ronde avec l'initiale.
-pub fn avatar(ui: &mut Ui, p: &Palette, name: &str, size: f32, online: Option<bool>) -> Response {
+pub fn avatar(ui: &mut Ui, p: &Palette, name: &str, size: f32, dot: Option<Dot>) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let painter = ui.painter();
     painter.circle_filled(rect.center(), size / 2.0, Color32::from_white_alpha(10));
     painter.circle_stroke(rect.center(), size / 2.0 - 0.5, Stroke::new(1.0, p.line_strong));
     let initial = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
     painter.text(rect.center(), Align2::CENTER_CENTER, initial, title_font(size * 0.42), p.text);
-    if let Some(on) = online {
-        let dot = rect.right_bottom() - vec2(size * 0.12, size * 0.12);
-        painter.circle_filled(dot, 5.5, p.bg);
-        status_dot(painter, p, dot, on);
+    if let Some(d) = dot {
+        let at = rect.right_bottom() - vec2(size * 0.12, size * 0.12);
+        painter.circle_filled(at, 5.5, p.bg);
+        status_dot(painter, p, at, d);
     }
     resp
 }
@@ -572,7 +625,7 @@ pub fn logo(ui: &mut Ui, p: &Palette, size: f32) {
 
 /// Nom de l'application.
 pub fn brand(ui: &mut Ui, p: &Palette, size: f32) {
-    ui.label(egui::RichText::new("Transfert Fichier").font(title_font(size)).color(p.text));
+    ui.label(egui::RichText::new("SendDirect").font(title_font(size)).color(p.text));
 }
 
 /// Champ de saisie aux couleurs du thème.
@@ -581,4 +634,71 @@ pub fn field<'t>(text: &'t mut String, hint: &str, p: &Palette) -> egui::TextEdi
         .hint_text(egui::RichText::new(hint).color(with_alpha(p.muted, 170)))
         .margin(egui::Margin::symmetric(12, 10))
         .font(FontId::proportional(14.5))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tf_core::HaloTheme;
+
+    #[test]
+    fn couleurs() {
+        assert_eq!(luminance(Color32::BLACK), 0.0);
+        assert!((luminance(Color32::WHITE) - 1.0).abs() < 1e-6);
+        let (a, b) = (Color32::from_rgb(0, 100, 200), Color32::from_rgb(200, 0, 100));
+        assert_eq!(mix(a, b, 0.0), a);
+        assert_eq!(mix(a, b, 1.0), b);
+        assert_eq!(mix(a, b, 0.5), Color32::from_rgb(100, 50, 150));
+        assert_eq!(with_alpha(Color32::from_rgb(10, 20, 30), 0).a(), 0);
+        assert_eq!(c3([1, 2, 3]), Color32::from_rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn boutons_lisibles_fond_sombre() {
+        for c in [Color32::BLACK, Color32::from_rgb(20, 0, 60), Color32::from_rgb(0, 40, 0), Color32::from_rgb(103, 232, 249), Color32::WHITE] {
+            assert!(luminance(readable(c)) >= 0.42 - 1e-3, "bouton trop sombre pour {c:?}");
+            assert!(luminance(dark_enough(c)) <= 0.16 + 1e-2, "fond trop clair pour {c:?}");
+        }
+        let bright = Color32::from_rgb(103, 232, 249);
+        assert_eq!(readable(bright), bright, "déjà lisible : inchangée");
+        let dark = Color32::from_rgb(10, 10, 30);
+        assert_eq!(dark_enough(dark), dark, "déjà sombre : inchangée");
+    }
+
+    #[test]
+    fn themes_prets() {
+        let names: std::collections::HashSet<&str> = THEMES.iter().map(|t| theme_name(*t)).collect();
+        assert_eq!(names.len(), THEMES.len());
+        for t in THEMES {
+            let (p, scene) = preset(t);
+            assert_eq!(scene.bg, p.bg);
+            assert!(!scene.main.is_empty() && !scene.login.is_empty(), "{t:?} sans lueur");
+            for h in preset_halos(t) {
+                assert!((0.0..=1.0).contains(&h.x) && (0.0..=1.0).contains(&h.y) && h.size <= HALO_MAX, "{t:?} : {h:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn apparence_choisie() {
+        let mut look = Look { mode: LookMode::Couleur, color: [220, 40, 40], ..Look::default() };
+        let (p, scene) = resolve(Theme::Horizon, &look);
+        assert!(scene.main.is_empty() && scene.login.is_empty(), "mode couleur : pas de halo");
+        assert!(luminance(scene.bg) <= 0.17);
+        assert!(luminance(p.accent) >= 0.41);
+        // Thème personnel : l'accent vient du plus grand halo
+        look.mode = LookMode::Halos;
+        look.saved.push(HaloTheme { name: "x".into(), halos: vec![Halo { size: 100.0, color: [255, 0, 0], ..Halo::default() }, Halo { size: 900.0, color: [0, 255, 0], ..Halo::default() }] });
+        look.custom = Some(0);
+        let (p, scene) = resolve(Theme::Horizon, &look);
+        assert_eq!(scene.main.len(), 2);
+        assert!(p.accent.g() > p.accent.r(), "vert, la couleur du plus grand halo");
+        // Thème personnel supprimé : retour au thème prêt
+        look.custom = Some(5);
+        let (_, scene) = resolve(Theme::Galaxie, &look);
+        assert_eq!(scene.main.len(), preset_glows(Theme::Galaxie, false).len());
+        // Aucun halo : accent par défaut, pas de panique
+        let (p, _) = custom_scene(&[]);
+        assert_eq!(p.accent, Color32::from_rgb(103, 232, 249));
+    }
 }

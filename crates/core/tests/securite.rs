@@ -124,7 +124,13 @@ fn attaques_bloquees() {
     alice.send(Cmd::Accept { id, dest: None });
     rt.block_on(async {
         let mut r = _recv;
-        let m = tokio::time::timeout(Duration::from_secs(5), net::read_msg(&mut r)).await.unwrap().unwrap();
+        // (Le statut d'alice, annoncé à la connexion, passe avant)
+        let m = loop {
+            let m = tokio::time::timeout(Duration::from_secs(5), net::read_msg(&mut r)).await.unwrap().unwrap();
+            if net::presence_of(&m).is_none() {
+                break m;
+            }
+        };
         assert_eq!(m, Msg::Accept { id: 43, offset: 0 });
         // Mauvaise position : ignoré
         let mut bad = conn.open_uni().await.unwrap();

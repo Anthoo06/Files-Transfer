@@ -1,4 +1,4 @@
-//! Application de bureau Transfert Fichier (interface egui).
+//! Application de bureau SendDirect (interface egui).
 //!
 //! Toute la logique (réseau, chiffrement, fichiers) est dans `tf-core` :
 //! l'interface lit le `Model` partagé et envoie des `Cmd`.
@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Layout, Pos2, RichText, Sense, Stroke, StrokeKind, UiBuilder};
-use tf_core::{fmt_duration, fmt_size, Cmd, ConnState, Core, Dir, FriendView, Halo, HaloTheme, KeyStatus, LookMode, Me, RequestView, Settings, Status, Theme, TransferView};
-use theme::{title_font, with_alpha, Palette, Scene};
+use tf_core::i18n::{self, tr, trf};
+use tf_core::{fmt_duration, fmt_size, Cmd, ConnState, Core, Dir, FriendView, TextView, Halo, HaloTheme, KeyStatus, Lang, LookMode, Me, Presence, RequestView, Settings, Status, Theme, TransferView};
+use theme::{title_font, with_alpha, Dot, Palette, Scene};
 
 /// Éditeur de halos : l'application s'affiche en image, chaque clic pose un halo.
 struct HaloEditor {
@@ -33,8 +34,23 @@ const NOTICE_SECS: f32 = 6.0;
 /// Lance l'application (dossier de configuration : `TF_CONFIG`, sinon celui de l'utilisateur).
 pub fn run() -> eframe::Result {
     let config_dir = std::env::var_os("TF_CONFIG").map(PathBuf::from).unwrap_or_else(tf_core::store::default_config_dir);
+    // Langue choisie (sinon celle de Windows) dès le début : le message « déjà ouvert » l'utilise
+    let early = Settings::load(&config_dir);
+    i18n::set(early.language.unwrap_or_else(system_lang));
     // Une seule fenêtre à la fois : deux copies écriraient l'une sur l'autre
     install_crash_hook(config_dir.clone());
+    // Clic droit « Envoyer avec SendDirect » : le fichier est déposé pour la fenêtre
+    // ouverte (Windows lance une copie par fichier choisi)
+    let to_send = send_args();
+    if !to_send.is_empty() {
+        let text = to_send.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\n");
+        drop_file(&config_dir, "txt", &text);
+    }
+    // Bouton d'une notification (« Accepter », « Refuser ») : transmis à la fenêtre ouverte
+    let action = std::env::args().skip_while(|a| a != notify::ACTION_ARG).nth(1);
+    if let Some(a) = &action {
+        drop_file(&config_dir, "act", a);
+    }
     // Juste après une mise à jour, l'ancienne version finit de se fermer : on l'attend
     let after_update = std::env::args().any(|a| a == update::AFTER_UPDATE);
     let mut lock = single_instance(&config_dir);
@@ -47,20 +63,28 @@ pub fn run() -> eframe::Result {
     }
     let Some(_lock) = lock else {
         // Déjà ouverte (même réduite ou cachée derrière) : on la montre
-        if notify::focus_other_instance() {
+        // (« Refuser » se fait sans montrer la fenêtre)
+        if action.as_deref().is_some_and(|a| a.contains("/refuser/")) || notify::focus_other_instance() || !to_send.is_empty() || action.is_some() {
             return Ok(());
         }
         rfd::MessageDialog::new()
-            .set_title("Transfert Fichier")
-            .set_description("Transfert Fichier est déjà ouvert. Retrouvez-le dans la barre des tâches.")
+            .set_title("SendDirect")
+            .set_description(tr("SendDirect est déjà ouvert. Retrouvez-le dans la barre des tâches."))
             .set_level(rfd::MessageLevel::Info)
             .show();
         return Ok(());
     };
     // Lancement au démarrage : chemin remis à jour (l'application a pu être déplacée)
     // (Version du Store : c'est Windows qui gère le démarrage, via le paquet)
-    if !update::store_install() && Settings::load(&config_dir).start_with_windows {
+    if !update::store_install() && early.start_with_windows {
         let _ = notify::set_autostart(true);
+    }
+    // (TF_SANS_MAJ : essais, rien n'est inscrit dans Windows)
+    if !update::store_install() && std::env::var_os("TF_SANS_MAJ").is_none() {
+        let _ = notify::register_actions();
+    }
+    if !update::store_install() && early.context_menu && std::env::var_os("TF_SANS_MAJ").is_none() {
+        let _ = notify::set_context_menu(true, tr("Envoyer avec SendDirect"));
     }
     eframe::run_native(
         "Transfert Fichier",
@@ -71,6 +95,240 @@ pub fn run() -> eframe::Result {
             Ok(Box::new(App::new(&cc.egui_ctx, core)))
         }),
     )
+}
+
+/// Fichiers et dossiers passés par le clic droit (`--envoyer chemin`).
+fn send_args() -> Vec<PathBuf> {
+    let args: Vec<String> = std::env::args().collect();
+    args.windows(2).filter(|w| w[0] == notify::SEND_ARG).map(|w| PathBuf::from(&w[1])).filter(|p| p.exists()).collect()
+}
+
+/// Dossier où les copies lancées par le clic droit déposent leurs chemins.
+fn inbox(config_dir: &Path) -> PathBuf {
+    config_dir.join("a-envoyer")
+}
+
+/// Dépose `text` pour la fenêtre ouverte (`ext` : « txt » chemins, « act » bouton).
+fn drop_file(config_dir: &Path, ext: &str, text: &str) {
+    let dir = inbox(config_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let name = format!("{}-{}.{ext}", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0), std::process::id());
+    // Écrit à côté puis renommé : jamais lu à moitié
+    let tmp = dir.join(format!("{name}.part"));
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(name));
+    }
+}
+
+/// Chemins déposés par le clic droit et boutons de notification (lus puis effacés).
+fn take_dropped(config_dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let Ok(rd) = std::fs::read_dir(inbox(config_dir)) else { return Default::default() };
+    let (mut paths, mut actions) = (Vec::new(), Vec::new());
+    for e in rd.flatten() {
+        let p = e.path();
+        let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_string();
+        if ext == "txt" || ext == "act" {
+            if let Ok(t) = std::fs::read_to_string(&p) {
+                if ext == "txt" {
+                    paths.extend(t.lines().filter(|l| !l.is_empty()).map(PathBuf::from).filter(|p| p.exists()));
+                } else {
+                    actions.push(t);
+                }
+            }
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    (paths, actions)
+}
+
+/// `senddirect:verbe/<id>/<clé>` → (verbe, id), seulement avec la bonne clé.
+fn parse_action<'a>(url: &'a str, key: &str) -> Option<(&'a str, u64)> {
+    let rest = url.trim().trim_matches('"').trim_end_matches('/');
+    let rest = rest.strip_prefix(notify::SCHEME)?.strip_prefix(':')?;
+    let parts: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
+    let [verb, id, k] = parts[..] else { return None };
+    (k == key && matches!(verb, "accepter" | "refuser" | "ouvrir")).then_some(())?;
+    Some((verb, id.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests_actions {
+    use super::*;
+
+    #[test]
+    fn boutons_de_notification() {
+        assert_eq!(parse_action("senddirect:accepter/42/abc", "abc"), Some(("accepter", 42)));
+        assert_eq!(parse_action("senddirect:refuser/7/abc/", "abc"), Some(("refuser", 7)));
+        assert_eq!(parse_action("\"senddirect://ouvrir/7/abc\"", "abc"), Some(("ouvrir", 7)));
+        // Mauvaise clé (adresse venue d'un site web, ou d'une session précédente)
+        assert_eq!(parse_action("senddirect:accepter/42/xyz", "abc"), None);
+        assert_eq!(parse_action("senddirect:effacer/42/abc", "abc"), None);
+        assert_eq!(parse_action("autre:accepter/42/abc", "abc"), None);
+        assert_eq!(parse_action("senddirect:accepter/x/abc", "abc"), None);
+        assert_ne!(random_key(), random_key());
+    }
+
+    #[test]
+    fn liens_web() {
+        assert_eq!(web_link(" https://exemple.fr/a?b=1 "), Some("https://exemple.fr/a?b=1"));
+        assert_eq!(web_link("voici https://exemple.fr/album."), Some("https://exemple.fr/album"));
+        assert_eq!(web_link("pas de lien"), None);
+        assert_eq!(web_link("file:///C:/Windows"), None);
+        assert_eq!(web_link("https://a.fr\" & calc"), None);
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tf-app-{tag}-{:x}", rand_u64()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn rand_u64() -> u64 {
+        u64::from_str_radix(&random_key()[..16], 16).unwrap()
+    }
+
+    #[test]
+    fn depot_par_le_clic_droit() {
+        let cfg = temp("depot");
+        assert_eq!(take_dropped(&cfg), (vec![], vec![]), "rien encore");
+        let f1 = cfg.join("photo.jpg");
+        std::fs::write(&f1, b"x").unwrap();
+        drop_file(&cfg, "txt", &format!("{}\n\n{}\n", f1.display(), cfg.join("disparu.txt").display()));
+        drop_file(&cfg, "act", "senddirect:accepter/1/k");
+        // Fichier en cours d'écriture (.part) ou inconnu : ignoré
+        std::fs::write(inbox(&cfg).join("x.part"), b"").unwrap();
+        std::fs::write(inbox(&cfg).join("autre.bin"), b"").unwrap();
+        let (paths, actions) = take_dropped(&cfg);
+        assert_eq!(paths, vec![f1], "les chemins disparus sont ignorés");
+        assert_eq!(actions, vec!["senddirect:accepter/1/k".to_string()]);
+        assert_eq!(take_dropped(&cfg), (vec![], vec![]), "lus une seule fois");
+        let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn boutons_refuses() {
+        for url in [
+            "senddirect:accepter/42",
+            "senddirect:accepter/42/abc/plus",
+            "senddirect:accepter/99999999999999999999/abc",
+            "senddirect:Accepter/42/abc",
+            "senddirect:accepter//abc",
+            "senddirect:",
+            "",
+            "senddirectx:accepter/42/abc",
+        ] {
+            assert_eq!(parse_action(url, "abc"), None, "{url}");
+        }
+        assert_eq!(parse_action("senddirect:accepter/42/", ""), None, "clé vide");
+        assert_eq!(parse_action(" senddirect:ouvrir/0/abc ", "abc"), Some(("ouvrir", 0)));
+        assert_eq!(parse_action(&format!("senddirect:refuser/{}/abc", u64::MAX), "abc"), Some(("refuser", u64::MAX)));
+    }
+
+    #[test]
+    fn cle_des_boutons() {
+        let k = random_key();
+        assert_eq!(k.len(), 32);
+        assert!(k.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn liens_web_dans_un_texte() {
+        assert_eq!(web_link("(voir https://exemple.fr/a)"), Some("https://exemple.fr/a"));
+        assert_eq!(web_link("voir https://exemple.fr/a)."), Some("https://exemple.fr/a"));
+        assert_eq!(web_link("« https://exemple.fr/b »"), Some("https://exemple.fr/b"));
+        assert_eq!(web_link("http://site.fr/x, et https://autre.fr/y"), Some("http://site.fr/x"), "le premier lien");
+        assert_eq!(web_link("https://"), None);
+        assert_eq!(web_link("https://a"), None, "trop court");
+        assert_eq!(web_link("https://a.fr/<script>"), None);
+        assert_eq!(web_link("HTTPS://EXEMPLE.FR"), None);
+        assert_eq!(web_link(""), None);
+    }
+
+    #[test]
+    fn petits_textes() {
+        assert_eq!(lower_first("Échec : disque"), "échec : disque");
+        assert_eq!(lower_first(""), "");
+        assert_eq!(lower_first("a"), "a");
+        assert_eq!(short_path(Path::new(r"C:\a\b.txt")), r"C:\a\b.txt");
+        let long = Path::new(r#"C:\Users\quelqu'un\Documents\Projets\2026\rapport final.pdf"#);
+        let s = short_path(long);
+        assert!(s.starts_with('…') && s.ends_with("rapport final.pdf") && s.chars().count() == 33, "{s}");
+        assert_eq!(rgb([1, 2, 3]), Color32::from_rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn halos_sous_la_souris() {
+        let screen = egui::Rect::from_min_size(pos2(100.0, 50.0), vec2(1000.0, 500.0));
+        let h = |x: f32, y: f32| Halo { x, y, ..Halo::default() };
+        let halos = [h(0.5, 0.5), h(0.51, 0.5), h(0.1, 0.1)];
+        assert_eq!(halo_pos(&halos[0], screen), pos2(600.0, 300.0));
+        assert_eq!(halo_at(&halos, screen, pos2(611.0, 300.0)), Some(1), "le plus proche");
+        assert_eq!(halo_at(&halos, screen, pos2(200.0, 100.0)), Some(2));
+        assert_eq!(halo_at(&halos, screen, pos2(900.0, 500.0)), None);
+        assert_eq!(halo_at(&[], screen, pos2(600.0, 300.0)), None);
+    }
+
+    #[test]
+    fn etat_affiche_de_chaque_transfert() {
+        let p = theme::Palette::of(tf_core::Theme::Horizon);
+        let mk = |status: Status, dir: Dir, text: &str, paused_me: bool| {
+            let t = TransferView {
+                id: 1,
+                dir,
+                peer: "bob".into(),
+                name: "a.txt".into(),
+                size: 1,
+                progress: Default::default(),
+                status,
+                text: text.into(),
+                stop_stage: 0,
+                path: None,
+                started: None,
+                elapsed: None,
+                start_bytes: 0,
+                folder: None,
+                paused_me,
+                can_pause: false,
+            };
+            status_text(&p, &t)
+        };
+        assert_eq!(mk(Status::Waiting, Dir::Out, "", false).0, "en attente de son accord");
+        assert_eq!(mk(Status::Incoming, Dir::In, "", false).0, "veut vous l'envoyer");
+        assert_eq!(mk(Status::Transferring, Dir::Out, "", false).0, "");
+        assert_eq!(mk(Status::Paused, Dir::Out, "", true).0, "en pause");
+        assert_eq!(mk(Status::Paused, Dir::Out, "", false).0, "mis en pause par bob");
+        let full = mk(Status::Paused, Dir::In, "Disque plein : libérez de la place", true);
+        assert_eq!(full, ("disque plein : libérez de la place".to_string(), p.danger));
+        assert_eq!(mk(Status::Done, Dir::In, "", false), ("terminé, vérifié".to_string(), p.accent));
+        assert_eq!(mk(Status::Done, Dir::Out, "", false).0, "reçu et vérifié");
+        assert_eq!(mk(Status::Failed, Dir::In, "Échec : disque", false).0, "échec : disque", "pas de « échec : Échec »");
+        assert_eq!(mk(Status::Failed, Dir::In, "réseau coupé", false).0, "échec : réseau coupé");
+        assert_eq!(mk(Status::Failed, Dir::In, "", false).0, "échec");
+        assert_eq!(mk(Status::Declined, Dir::Out, "", false).1, p.warn);
+        assert_eq!(mk(Status::Cancelled, Dir::Out, "", false).1, p.muted);
+        assert_eq!(mk(Status::Interrupted, Dir::Out, "", false).1, p.warn);
+    }
+
+    #[test]
+    fn dates_dans_l_annee() {
+        let jan1 = 19_723 * 86_400 + 15 * 3600; // 1er janvier 2024, 15 h
+        assert_eq!(fmt_when(jan1 + 31 * 86_400, jan1 + 100 * 86_400, 0, 0), "1 févr. 15:00");
+        assert_eq!(fmt_when(jan1 - 3600 * 15, jan1, 0, 0), "aujourd'hui 00:00");
+        assert_eq!(fmt_when(jan1 - 3600 * 15 - 1, jan1, 0, 0), "hier 23:59");
+        assert_eq!(fmt_when(jan1, jan1, -16 * 3600, -16 * 3600), "aujourd'hui 23:00", "fuseau négatif");
+    }
+}
+
+/// Clé tirée au hasard à chaque lancement : seules les notifications de cette
+/// session peuvent accepter ou refuser (pas une adresse `senddirect:` venue d'ailleurs).
+fn random_key() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let part = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
 }
 
 /// Tout plantage écrit un rapport (message, endroit, pile d'appels) dans le dossier de configuration.
@@ -110,7 +368,7 @@ pub fn native_options() -> eframe::NativeOptions {
     let icon = egui::IconData { rgba: notify::icon_rgba(64), width: 64, height: 64 };
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Transfert Fichier")
+            .with_title("SendDirect")
             .with_icon(Arc::new(icon))
             .with_inner_size([1060.0, 720.0])
             .with_min_inner_size([820.0, 560.0])
@@ -134,7 +392,10 @@ struct View {
     transfers: Vec<TransferView>,
     invite: Option<(String, u64)>,
     notices: Vec<(String, bool, f32)>,
+    texts: Vec<TextView>,
     settings: Settings,
+    /// Statut vu par les amis (« Absent » automatique compris)
+    shown: Presence,
     fatal: Option<String>,
     /// Copié seulement quand la fenêtre d'historique est ouverte
     history: Vec<tf_core::HistoryEntry>,
@@ -155,12 +416,20 @@ pub struct App {
     pass2: String,
     remember: bool,
     // Écran principal
-    selected: Option<String>,
+    /// Destinataires choisis (identifiants des amis)
+    selected: Vec<String>,
+    /// Message en cours d'écriture (comme un mail) : titre, description, pièces jointes
+    text_title: String,
+    text_draft: String,
+    attach: Vec<PathBuf>,
     add_input: String,
     friends_open: bool,
     adding: bool,
-    /// Fichiers choisis avant d'avoir choisi l'ami
-    pending: Vec<PathBuf>,
+    /// Clé des boutons de notification de cette session (voir `random_key`)
+    action_key: String,
+    /// Dernière lecture des fichiers déposés par le clic droit, et lecture rapprochée jusqu'à
+    inbox_at: Instant,
+    inbox_until: Instant,
     details: Option<String>,
     confirm_remove: Option<String>,
     /// Nom affiché en cours de saisie (ami concerné, texte)
@@ -191,6 +460,9 @@ pub struct App {
     /// Dossiers montrés récemment (« Afficher le dossier quand un fichier est reçu ») :
     /// vingt fichiers reçus d'un coup n'ouvrent pas vingt fenêtres
     revealed: Vec<(PathBuf, Instant)>,
+    /// Choix du statut ouvert depuis l'avatar (et place de l'avatar)
+    status_menu: bool,
+    status_at: egui::Rect,
 }
 
 impl App {
@@ -209,6 +481,11 @@ impl App {
             let c = ctx.clone();
             notify::Notifier::start(Arc::new(move || c.request_repaint()))
         });
+        // Absent automatique : PC inutilisé depuis 10 minutes
+        if std::env::var_os("TF_SANS_MAJ").is_none() {
+            let c = core.clone();
+            let _ = std::thread::Builder::new().name("absence".into()).spawn(move || watch_idle(c));
+        }
         let app = App {
             notifier,
             updates,
@@ -220,11 +497,16 @@ impl App {
             pass: String::new(),
             pass2: String::new(),
             remember: true,
-            selected: None,
+            selected: Vec::new(),
+            text_title: String::new(),
+            text_draft: String::new(),
+            attach: Vec::new(),
             add_input: String::new(),
             friends_open: false,
             adding: false,
-            pending: Vec::new(),
+            action_key: random_key(),
+            inbox_at: Instant::now() - Duration::from_secs(1),
+            inbox_until: Instant::now() + Duration::from_secs(3),
             details: None,
             confirm_remove: None,
             rename: None,
@@ -242,12 +524,14 @@ impl App {
             awake: false,
             confirm_close: false,
             close_ok: false,
+            status_menu: false,
+            status_at: egui::Rect::NOTHING,
         };
         // Le lancement précédent s'est mal terminé : on le signale une fois
         let reports = tf_core::journal::new_reports(app.core.config_dir());
         if !reports.is_empty() {
             // (Pas forcément une fermeture : une erreur rattrapée écrit aussi un rapport)
-            app.local_notice("Un problème est survenu lors de la dernière utilisation. Un rapport a été enregistré (Paramètres › Application).", true);
+            app.local_notice("Un problème est survenu lors de la dernière utilisation. Un rapport a été enregistré (Paramètres › Compte).", true);
         }
         app
     }
@@ -285,7 +569,9 @@ impl App {
                 .map(|n| (n.text.clone(), n.error, now.duration_since(n.at).as_secs_f32()))
                 .filter(|n| n.2 < NOTICE_SECS)
                 .collect(),
+            texts: m.texts.clone(),
             settings: m.settings.clone(),
+            shown: m.settings.presence.shown(m.idle),
             fatal: m.fatal.clone(),
             history: if self.history_open { m.history.clone() } else { Vec::new() },
         }
@@ -342,7 +628,7 @@ impl App {
 
     /// Sélectionne un ami (utilisé par la démo).
     pub fn select(&mut self, name: &str) {
-        self.selected = self.core.lock().friends.iter().find(|f| f.name == name).map(|f| f.id.clone());
+        self.selected = self.core.lock().friends.iter().filter(|f| name.split('+').any(|n| n == f.name)).map(|f| f.id.clone()).collect();
     }
 
     /// Ouvre ou ferme le panneau d'amis (utilisé par la démo).
@@ -356,6 +642,19 @@ impl App {
     pub fn demo_update(&mut self, ctx: &egui::Context) {
         let c = ctx.clone();
         self.updates = Some(update::Updater::demo(Arc::new(move || c.request_repaint())));
+    }
+
+    /// Démo : message en cours d'écriture (titre, description, pièces jointes) ; `None` : fermé.
+    #[doc(hidden)]
+    pub fn demo_text(&mut self, draft: Option<(String, String, Vec<PathBuf>)>) {
+        let (title, body, attach) = draft.unwrap_or_default();
+        (self.text_title, self.text_draft, self.attach) = (title, body, attach);
+    }
+
+    /// Démo : ouvre ou ferme le choix du statut.
+    #[doc(hidden)]
+    pub fn demo_status_menu(&mut self, open: bool) {
+        self.status_menu = open;
     }
 
     pub fn open_settings(&mut self, open: bool) {
@@ -381,11 +680,31 @@ impl App {
 impl eframe::App for App {
     /// Appelé même fenêtre réduite (contrairement à `ui`) : les demandes sont signalées tout de suite.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Clic droit « Envoyer avec SendDirect » : le fichier devient une pièce jointe
+        if self.inbox_at.elapsed() > Duration::from_millis(400) {
+            self.inbox_at = Instant::now();
+            let (dropped, actions) = take_dropped(self.core.config_dir());
+            for a in actions {
+                self.notification_action(ctx, &a);
+            }
+            if !dropped.is_empty() {
+                self.add_attachments(dropped);
+                self.inbox_until = Instant::now() + Duration::from_secs(3);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        // (Explorateur : une copie par fichier, elles arrivent les unes après les autres)
+        if Instant::now() < self.inbox_until {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
         let (attention, alerts, notify_on, moving, busy) = {
             let mut m = self.core.lock();
             let moving = m.transfers.iter().any(|t| t.status == Status::Transferring);
             let busy = m.transfers.iter().any(|t| matches!(t.status, Status::Transferring | Status::Accepted));
-            (std::mem::take(&mut m.attention), std::mem::take(&mut m.alerts), m.settings.notifications, moving, busy)
+            // Ne pas déranger : ni notification ni clignotement
+            let quiet = m.settings.presence == Presence::Busy;
+            (std::mem::take(&mut m.attention) && !quiet, std::mem::take(&mut m.alerts), m.settings.notifications && !quiet, moving, busy)
         };
         // Pas de mise en veille pendant qu'un transfert avance (elle le couperait)
         if moving != self.awake {
@@ -412,8 +731,16 @@ impl eframe::App for App {
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         if notify_on && !focused {
             if let Some(n) = &self.notifier {
-                for (title, body) in &alerts {
-                    n.show(title, body);
+                for (title, body, offer) in &alerts {
+                    let (title, body) = (i18n::text(title), i18n::text(body));
+                    match offer {
+                        Some(id) => {
+                            let url = |verb: &str| format!("{}:{verb}/{id}/{}", notify::SCHEME, self.action_key);
+                            let buttons = notify::OfferButtons { accept: url("accepter"), decline: url("refuser"), open: url("ouvrir"), accept_label: tr("Accepter").into(), decline_label: tr("Refuser").into() };
+                            n.show_offer(&title, &body, buttons);
+                        }
+                        None => n.show(&title, &body),
+                    }
                 }
             }
         }
@@ -422,6 +749,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let v = self.snapshot();
+        // Langue : celle en cours de réglage s'affiche tout de suite (aperçu)
+        let lang = self.draft.as_ref().filter(|_| self.settings_open).map_or(v.settings.language, |d| d.language);
+        i18n::set(lang.unwrap_or_else(system_lang));
         // Pendant le réglage, le thème choisi s'affiche tout de suite (aperçu)
         // (et dans l'éditeur, les halos en cours de placement)
         let look = match &self.editor {
@@ -447,6 +777,7 @@ impl eframe::App for App {
             self.editor = None;
             self.settings_window(&ctx, &v);
             self.history_window(&ctx, &v);
+            self.status_popup(&ctx, &v);
             // Écran principal : le bandeau de mise à jour est placé sous la barre du haut
             if v.me.is_none() {
                 self.update_banner(&ctx);
@@ -493,25 +824,25 @@ impl App {
             ui.vertical_centered(|ui| {
                 theme::logo(ui, &p, 48.0);
                 ui.add_space(12.0);
-                ui.label(RichText::new("Transfert Fichier").font(title_font(24.0)));
+                ui.label(RichText::new("SendDirect").font(title_font(24.0)));
                 ui.add_space(-4.0);
                 // Compte existant : son nom ; sinon une invitation à le créer
-                let sub = if register { "Créez votre compte" } else { self.user.as_str() };
+                let sub = if register { tr("Créez votre compte") } else { self.user.as_str() };
                 ui.label(RichText::new(sub).color(p.muted));
             });
             ui.add_space(18.0);
             let w = ui.available_width();
             if register {
-                ui.add(theme::field(&mut self.user, "Votre nom", &p).desired_width(w)).on_hover_text("Le nom que verront vos amis");
+                ui.add(theme::field(&mut self.user, tr("Votre nom"), &p).desired_width(w)).on_hover_text(tr("Le nom que verront vos amis"));
             }
-            let hint = if register { "Mot de passe (8 caractères min.)" } else { "Mot de passe" };
+            let hint = if register { tr("Mot de passe (8 caractères min.)") } else { tr("Mot de passe") };
             let pass = ui.add(theme::field(&mut self.pass, hint, &p).password(true).desired_width(w));
             let mut enter = pass.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if register {
-                let p2 = ui.add(theme::field(&mut self.pass2, "Confirmer le mot de passe", &p).password(true).desired_width(w));
+                let p2 = ui.add(theme::field(&mut self.pass2, tr("Confirmer le mot de passe"), &p).password(true).desired_width(w));
                 enter = p2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             }
-            ui.checkbox(&mut self.remember, RichText::new("Rester connecté").color(p.muted)).on_hover_text("30 jours sur ce PC, même après avoir fermé l'application");
+            ui.checkbox(&mut self.remember, RichText::new(tr("Rester connecté")).color(p.muted)).on_hover_text(tr("30 jours sur ce PC, même après avoir fermé l'application"));
             ui.add_space(4.0);
 
             let mismatch = register && !self.pass2.is_empty() && self.pass != self.pass2;
@@ -521,11 +852,11 @@ impl App {
             let short = register && !self.pass.is_empty() && self.pass.chars().count() < 8;
             let ok = !v.busy && !self.user.trim().is_empty() && !self.pass.is_empty() && (!register || (self.pass == self.pass2 && !bad_name && !short));
             let text = if v.busy {
-                "Vérification…"
+                tr("Vérification…")
             } else if register {
-                "Créer mon compte"
+                tr("Créer mon compte")
             } else {
-                "Se connecter"
+                tr("Se connecter")
             };
             if theme::primary_button(ui, &p, text, ok, Some(w)).clicked() || (ok && enter) {
                 let (user, pass, remember) = (self.user.trim().to_string(), self.pass.clone(), self.remember);
@@ -534,22 +865,22 @@ impl App {
                 self.pass2.clear();
             }
             if bad_name {
-                ui.colored_label(p.danger, "Nom : 2 à 32 caractères");
+                ui.colored_label(p.danger, tr("Nom : 2 à 32 caractères"));
             }
             if short {
-                ui.colored_label(p.danger, "Mot de passe trop court : 8 caractères minimum");
+                ui.colored_label(p.danger, tr("Mot de passe trop court : 8 caractères minimum"));
             }
             if mismatch {
-                ui.colored_label(p.danger, "Les mots de passe ne correspondent pas");
+                ui.colored_label(p.danger, tr("Les mots de passe ne correspondent pas"));
             }
             if let Some(e) = &v.auth_error {
-                ui.colored_label(p.danger, e);
+                ui.colored_label(p.danger, i18n::text(e).into_owned());
             }
             // Le seul avertissement qui compte : le mot de passe perdu l'est pour de bon
             if register && !mismatch && !short {
                 ui.add_space(6.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Notez-le : il ne peut pas être récupéré.").small().color(p.muted));
+                    ui.label(RichText::new(tr("Notez-le : il ne peut pas être récupéré.")).small().color(p.muted));
                 });
             }
         });
@@ -569,21 +900,26 @@ impl App {
                     theme::brand(ui, &p, 15.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let online = !matches!(v.conn, ConnState::Offline(_));
-                        let r = theme::avatar(ui, &p, &me.name, 32.0, Some(v.conn == ConnState::Connected));
-                        let hint = match &v.conn {
-                            ConnState::Connected => format!("{} · réseau prêt", me.name),
-                            ConnState::Connecting => format!("{} · connexion au réseau…", me.name),
-                            ConnState::Offline(why) => format!("{} · hors ligne ({why})", me.name),
-                        };
-                        r.on_hover_text(hint);
+                        // Avatar : un clic ouvre le choix du statut (en ligne, absent…), comme sur une messagerie
+                        let dot = Dot::of(v.conn == ConnState::Connected, v.shown);
+                        let r = theme::avatar(ui, &p, &me.name, 32.0, Some(dot));
+                        let r = ui.interact(r.rect, egui::Id::unique("mon-statut"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if self.status_menu || r.hovered() {
+                            ui.painter().circle_stroke(r.rect.center(), 18.5, Stroke::new(1.5, with_alpha(p.accent, if self.status_menu { 180 } else { 90 })));
+                        }
+                        let r = r.on_hover_text(format!("{} · {}", me.name, tr(v.shown.label())));
+                        self.status_at = r.rect;
+                        if r.clicked() {
+                            self.status_menu = !self.status_menu;
+                        }
                         ui.add_space(4.0);
                         // Un seul panneau à la fois : sinon ils s'empilent et se cachent l'un l'autre
-                        if icon_button(ui, &p, self.settings_open, 0, gear_icon).on_hover_text("Paramètres").clicked() {
+                        if icon_button(ui, &p, self.settings_open, 0, gear_icon).on_hover_text(tr("Paramètres")).clicked() {
                             self.settings_open = !self.settings_open;
                             self.history_open = false;
                             self.close_friends();
                         }
-                        if icon_button(ui, &p, self.history_open, 0, clock_icon).on_hover_text("Historique").clicked() {
+                        if icon_button(ui, &p, self.history_open, 0, clock_icon).on_hover_text(tr("Historique")).clicked() {
                             self.history_open = !self.history_open;
                             self.confirm_clear_history = false;
                             self.settings_open = false;
@@ -611,11 +947,11 @@ impl App {
             });
         }
 
-        // Fichiers déposés sur la fenêtre : envoyés à l'ami choisi, sinon on demande à qui
+        // Fichiers déposés sur la fenêtre : pièces jointes du message en cours
         let dropped: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         let hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
         if !dropped.is_empty() && self.editor.is_none() {
-            self.send_or_ask(v, dropped);
+            self.add_attachments(dropped);
         }
 
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top: 18, bottom: 16 })).show(ui, |ui| {
@@ -637,16 +973,37 @@ impl App {
         self.friend_details(ui.ctx(), v);
     }
 
-    /// Envoie à l'ami choisi ; sans ami choisi, garde les fichiers et ouvre la liste d'amis.
-    fn send_or_ask(&mut self, v: &View, paths: Vec<PathBuf>) {
-        match self.selected.clone().filter(|s| v.friends.iter().any(|f| &f.id == s)) {
-            Some(to) => self.core.send(Cmd::Send { to, paths }),
-            None if v.friends.is_empty() => self.local_notice("Ajoutez d'abord un ami pour pouvoir lui envoyer des fichiers.", true),
-            None => {
-                self.pending = paths;
-                self.friends_open = true;
+    /// Destinataires choisis encore dans la liste d'amis.
+    fn recipients(&self, v: &View) -> Vec<FriendView> {
+        self.selected.iter().filter_map(|s| v.friends.iter().find(|f| &f.id == s)).cloned().collect()
+    }
+
+    fn add_attachments(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            if !self.attach.contains(&p) {
+                self.attach.push(p);
             }
         }
+    }
+
+    /// Envoie le message (titre, description, pièces jointes) aux amis choisis.
+    fn send_text(&mut self, v: &View) {
+        let (title, body) = (self.text_title.trim().to_string(), self.text_draft.trim().to_string());
+        if title.is_empty() && body.is_empty() && self.attach.is_empty() {
+            return;
+        }
+        let to = self.recipients(v);
+        if to.is_empty() {
+            self.local_notice("Choisissez d'abord à qui envoyer le message.", true);
+            self.friends_open = true;
+            return;
+        }
+        for f in to {
+            self.core.send(Cmd::SendMessage { to: f.id, title: title.clone(), body: body.clone(), paths: self.attach.clone() });
+        }
+        self.text_title.clear();
+        self.text_draft.clear();
+        self.attach.clear();
     }
 
     /// Premier lancement : aucun ami, une seule chose à faire.
@@ -654,11 +1011,11 @@ impl App {
         let p = self.p;
         ui.add_space((ui.available_height() * 0.22).max(20.0));
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(format!("Bienvenue, {}", me.name)).font(title_font(28.0)));
+            ui.label(RichText::new(trf("Bienvenue, {}", &[&me.name])).font(title_font(28.0)));
             ui.add_space(2.0);
-            ui.label(RichText::new("Ajoutez un ami pour commencer.").color(p.muted));
+            ui.label(RichText::new(tr("Ajoutez un ami pour commencer.")).color(p.muted));
             ui.add_space(18.0);
-            if theme::primary_button(ui, &p, "Ajouter un ami", true, Some(220.0)).clicked() {
+            if theme::primary_button(ui, &p, tr("Ajouter un ami"), true, Some(220.0)).clicked() {
                 self.friends_open = true;
                 self.adding = true;
             }
@@ -667,60 +1024,217 @@ impl App {
 
     fn send_box(&mut self, ui: &mut egui::Ui, v: &View, hovering: bool) {
         let p = self.p;
-        let friend = self.selected.as_ref().and_then(|s| v.friends.iter().find(|f| &f.id == s)).cloned();
+        let friends = self.recipients(v);
+        let names = friends.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
 
         // « Envoyer à [ami ▾] » : un clic ouvre la liste d'amis
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 44.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new("Envoyer à").font(title_font(22.0)).color(p.muted));
+            ui.label(RichText::new(tr("Envoyer à")).font(title_font(22.0)).color(p.muted));
             ui.add_space(4.0);
-            if recipient_chip(ui, &p, friend.as_ref()).clicked() {
+            let r = recipient_chip(ui, &p, friends.first(), friends.len().saturating_sub(1));
+            let r = if friends.len() > 1 { r.on_hover_text(&names) } else { r };
+            if r.clicked() {
                 self.friends_open = true;
             }
         });
-        if let Some(f) = &friend {
-            if !f.online {
-                ui.add_space(2.0);
-                ui.label(RichText::new("Hors ligne : l'envoi partira dès son retour.").small().color(p.muted));
-            }
+        let offline: Vec<&str> = friends.iter().filter(|f| !f.online).map(|f| f.name.as_str()).collect();
+        if !offline.is_empty() {
+            ui.add_space(2.0);
+            let text = if friends.len() == 1 {
+                tr("Hors ligne : l'envoi partira dès son retour.").to_string()
+            } else {
+                trf("Hors ligne : {}. L'envoi partira dès leur retour.", &[&offline.join(", ")])
+            };
+            ui.label(RichText::new(text).small().color(p.muted));
         }
         ui.add_space(14.0);
 
-        let title = if hovering { "Relâchez pour envoyer" } else { "Déposez fichiers ou dossiers ici" };
-        let sub = if hovering { "" } else { "ou cliquez pour les choisir" };
-        if drop_zone(ui, &p, hovering, title, sub).clicked() {
-            let mut dialog = rfd::FileDialog::new();
-            if let Some(f) = &friend {
-                dialog = dialog.set_title(format!("Fichiers à envoyer à {}", f.name));
+        // Comme un mail : titre, description, puis les pièces jointes (glissées dans la
+        // zone ou ajoutées avec les boutons)
+        let (mut send, mut remove, mut add_files, mut add_folder) = (false, None, false, false);
+        theme::card(ui, &p, false, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.text_title)
+                    .id(egui::Id::unique("titre-message"))
+                    .hint_text(tr("Titre (facultatif)"))
+                    .font(title_font(18.0))
+                    .desired_width(f32::INFINITY)
+                    .char_limit(tf_core::net::MAX_TITLE / 2),
+            );
+            ui.add_space(8.0);
+            let r = ui.add(
+                egui::TextEdit::multiline(&mut self.text_draft)
+                    .id(egui::Id::unique("texte-a-envoyer"))
+                    .hint_text(tr("Description, lien… (facultatif)"))
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .char_limit(tf_core::net::MAX_TEXT / 4),
+            );
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command) {
+                send = true;
             }
-            if let Some(paths) = dialog.pick_files() {
-                self.send_or_ask(v, paths);
+
+            ui.add_space(14.0);
+            ui.label(RichText::new(trf("Pièces jointes ({})", &[&self.attach.len().to_string()])).small().color(p.muted));
+            ui.add_space(6.0);
+            let zone = egui::Frame::new().inner_margin(14).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if self.attach.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(10.0);
+                        let text = if hovering { tr("Relâchez pour joindre") } else { tr("Glissez vos fichiers ou dossiers ici") };
+                        ui.label(RichText::new(text).font(title_font(15.0)).color(if hovering { p.accent } else { p.text }));
+                        ui.label(RichText::new(tr("ou cliquez pour les choisir")).small().color(p.muted));
+                        ui.add_space(10.0);
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, path) in self.attach.iter().enumerate() {
+                            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string());
+                            egui::Frame::new().fill(Color32::from_white_alpha(8)).stroke(Stroke::new(1.0, p.line_strong)).corner_radius(8).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 4 }).show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(RichText::new(&name).color(p.text)).on_hover_text(path.display().to_string());
+                                if path.is_dir() {
+                                    ui.label(RichText::new(tr("dossier")).small().color(p.muted));
+                                }
+                                let r = ui.add(egui::Button::new(RichText::new("×").color(p.muted)).frame(false)).on_hover_text(tr("Retirer de la liste"));
+                                if r.clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(tr("Glissez-en d'autres ici")).small().color(p.muted));
+                }
+            });
+            let rect = zone.response.rect;
+            let empty_click = self.attach.is_empty() && ui.interact(rect, egui::Id::unique("zone-pj"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            let lit = hovering;
+            ui.painter().rect_filled(rect, 12.0, if lit { with_alpha(p.accent, 14) } else { Color32::from_white_alpha(3) });
+            let color = if lit { p.accent } else { p.line_strong };
+            let r = rect.shrink(0.5);
+            for w in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()].windows(2) {
+                ui.painter().extend(egui::Shape::dashed_line(&[w[0], w[1]], Stroke::new(1.0, color), 6.0, 5.0));
+            }
+            add_files = empty_click;
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                add_files |= theme::ghost_button(ui, &p, tr("Ajouter des fichiers…"), p.text).clicked();
+                add_folder = theme::ghost_button(ui, &p, tr("Ajouter un dossier…"), p.text).clicked();
+            });
+
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                let ready = !self.text_title.trim().is_empty() || !self.text_draft.trim().is_empty() || !self.attach.is_empty();
+                if theme::primary_button(ui, &p, tr("Envoyer"), ready, Some(140.0)).clicked() {
+                    send = true;
+                }
+                ui.label(RichText::new(tr("Ctrl+Entrée pour envoyer")).small().color(p.muted));
+            });
+        });
+        if let Some(i) = remove {
+            self.attach.remove(i);
+        }
+        let pick_title = if friends.is_empty() { tr("Pièces jointes").to_string() } else { trf("Pièces jointes pour {}", &[&names]) };
+        if add_files {
+            if let Some(paths) = rfd::FileDialog::new().set_title(&pick_title).pick_files() {
+                self.add_attachments(paths);
             }
         }
-        ui.add_space(4.0);
-        ui.vertical_centered(|ui| {
-            let r = ui.add(egui::Button::new(RichText::new("Envoyer un dossier…").small().color(p.muted)).frame(false));
-            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                let mut dialog = rfd::FileDialog::new();
-                if let Some(f) = &friend {
-                    dialog = dialog.set_title(format!("Dossiers à envoyer à {}", f.name));
+        if add_folder {
+            if let Some(paths) = rfd::FileDialog::new().set_title(&pick_title).pick_folders() {
+                self.add_attachments(paths);
+            }
+        }
+        if send {
+            self.send_text(v);
+        }
+    }
+
+    /// Message reçu ou envoyé, comme un mail : titre, description (copiable, ouvrable si
+    /// c'est un lien web), puis ses pièces jointes.
+    fn text_card(&mut self, ui: &mut egui::Ui, v: &View, t: &TextView) {
+        let p = self.p;
+        ui.horizontal(|ui| {
+            // Enveloppe
+            let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+            ui.painter().circle_filled(rect.center(), 16.0, Color32::from_white_alpha(8));
+            ui.painter().circle_stroke(rect.center(), 15.5, Stroke::new(1.0, p.line_strong));
+            let env = egui::Rect::from_center_size(rect.center(), vec2(15.0, 11.0));
+            let stroke = Stroke::new(1.3, p.accent);
+            ui.painter().rect_stroke(env, 1.5, stroke, egui::StrokeKind::Middle);
+            ui.painter().line_segment([env.left_top(), pos2(env.center().x, env.center().y + 1.0)], stroke);
+            ui.painter().line_segment([env.right_top(), pos2(env.center().x, env.center().y + 1.0)], stroke);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.set_max_width((ui.available_width() - 200.0).max(140.0));
+                let who = if t.incoming { trf("Message de {}", &[&t.peer]) } else { trf("Message pour {}", &[&t.peer]) };
+                ui.label(RichText::new(who).small().color(p.muted));
+                if !t.title.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&t.title).font(title_font(16.0)).color(p.text)).wrap());
                 }
-                if let Some(paths) = dialog.pick_folders() {
-                    self.send_or_ask(v, paths);
+                if !t.text.is_empty() {
+                    let shown: String = if t.text.chars().count() > 600 { t.text.chars().take(600).collect::<String>() + "…" } else { t.text.clone() };
+                    ui.add(egui::Label::new(RichText::new(shown).color(p.text)).wrap());
                 }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                let r = ui.add(egui::Button::new(RichText::new("×").size(16.0).color(p.muted)).frame(false)).on_hover_text(tr("Retirer de la liste"));
+                if r.clicked() {
+                    self.core.send(Cmd::DismissText(t.id));
+                }
+                if !t.text.is_empty() && theme::ghost_button(ui, &p, tr("Copier"), p.text).on_hover_text(tr("Copier la description")).clicked() {
+                    ui.ctx().copy_text(t.text.clone());
+                    self.local_notice("Copié", false);
+                }
+                if let Some(url) = web_link(&t.text) {
+                    if theme::ghost_button(ui, &p, tr("Ouvrir le lien"), p.text).on_hover_text(url).clicked() {
+                        let _ = std::process::Command::new("explorer").arg(url).spawn();
+                    }
+                }
+            });
+        });
+
+        // Pièces jointes : les envois qui accompagnent le message
+        let items: Vec<&TransferView> = t.items.iter().filter_map(|id| v.transfers.iter().find(|x| x.id == *id && x.peer == t.peer)).collect();
+        if items.is_empty() {
+            return;
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(trf("Pièces jointes ({})", &[&items.len().to_string()])).small().color(p.muted));
+            let waiting: Vec<&TransferView> = items.iter().copied().filter(|x| x.status == Status::Incoming).collect();
+            if waiting.len() > 1 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::primary_button(ui, &p, &trf("Tout accepter ({})", &[&waiting.len().to_string()]), true, None).clicked() {
+                        for x in waiting {
+                            self.accept(x, &v.settings);
+                        }
+                    }
+                });
             }
         });
+        ui.add_space(4.0);
+        for x in items {
+            egui::Frame::new().fill(Color32::from_white_alpha(4)).stroke(Stroke::new(1.0, p.line)).corner_radius(10).inner_margin(10).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.transfer_card(ui, v, x);
+            });
+            ui.add_space(6.0);
+        }
     }
 
     fn transfers(&mut self, ui: &mut egui::Ui, v: &View) {
         let p = self.p;
-        if v.transfers.is_empty() {
+        if v.transfers.is_empty() && v.texts.is_empty() {
             return;
         }
         ui.horizontal(|ui| {
-            theme::section(ui, &p, "Activité");
-            if v.transfers.iter().any(|t| t.status.is_final()) {
+            theme::section(ui, &p, tr("Activité"));
+            if v.transfers.iter().any(|t| t.status.is_final()) || !v.texts.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let r = ui.add(egui::Button::new(RichText::new("Effacer les terminés").small().color(p.muted)).frame(false));
+                    let r = ui.add(egui::Button::new(RichText::new(tr("Effacer les terminés")).small().color(p.muted)).frame(false));
                     if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.core.send(Cmd::ClearFinished);
                     }
@@ -731,7 +1245,9 @@ impl App {
         // D'abord ce qui attend une réponse, puis ce qui avance, puis l'historique
         // Dans chaque groupe, le plus récent en haut (un nouvel envoi ne doit pas se
         // retrouver tout en bas d'une longue liste)
-        let mut list: Vec<(usize, &TransferView)> = v.transfers.iter().enumerate().collect();
+        // Les pièces jointes s'affichent dans leur message
+        let attached: std::collections::HashSet<(u64, &str)> = v.texts.iter().flat_map(|t| t.items.iter().map(move |i| (*i, t.peer.as_str()))).collect();
+        let mut list: Vec<(usize, &TransferView)> = v.transfers.iter().enumerate().filter(|(_, t)| !attached.contains(&(t.id, t.peer.as_str()))).collect();
         list.sort_by_key(|(i, t)| {
             let group = match t.status {
                 Status::Incoming => 0,
@@ -742,6 +1258,10 @@ impl App {
         });
         let list: Vec<&TransferView> = list.into_iter().map(|(_, t)| t).collect();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for t in v.texts.iter().rev() {
+                theme::card(ui, &p, t.incoming, |ui| self.text_card(ui, v, t));
+                ui.add_space(8.0);
+            }
             for t in list {
                 theme::card(ui, &p, t.status == Status::Incoming, |ui| self.transfer_card(ui, v, t));
                 ui.add_space(8.0);
@@ -759,7 +1279,7 @@ impl App {
             ui.painter().circle_stroke(rect.center(), 15.5, Stroke::new(1.0, p.line_strong));
             let arrow = if t.dir == Dir::Out { "↑" } else { "↓" };
             let size_text = match t.folder {
-                Some((f, _)) => format!("dossier · {f} fichier{} · {}", if f > 1 { "s" } else { "" }, fmt_size(t.size)),
+                Some((f, _)) => trf(if f > 1 { "dossier · {} fichiers · {}" } else { "dossier · {} fichier · {}" }, &[&f, &fmt_size(t.size)]),
                 None => fmt_size(t.size),
             };
             let arrow_color = if t.status.is_final() && t.status != Status::Done { p.muted } else { p.accent };
@@ -772,8 +1292,8 @@ impl App {
                 ui.set_max_width((ui.available_width() - 230.0).max(140.0));
                 ui.add(egui::Label::new(RichText::new(&t.name).font(title_font(14.5))).truncate()).on_hover_text(&t.name);
                 let who = match t.dir {
-                    Dir::Out => format!("à {}", t.peer),
-                    Dir::In => format!("de {}", t.peer),
+                    Dir::Out => trf("à {}", &[&t.peer]),
+                    Dir::In => trf("de {}", &[&t.peer]),
                 };
                 let (state, color) = status_text(&p, t);
                 ui.horizontal(|ui| {
@@ -787,23 +1307,23 @@ impl App {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match t.status {
                 Status::Incoming => {
-                    if theme::primary_button(ui, &p, "Accepter", true, None).clicked() {
+                    if theme::primary_button(ui, &p, tr("Accepter"), true, None).clicked() {
                         self.accept(t, &v.settings);
                     }
-                    if theme::ghost_button(ui, &p, "Refuser", p.text).clicked() {
+                    if theme::ghost_button(ui, &p, tr("Refuser"), p.text).clicked() {
                         self.core.send(Cmd::Decline(t.id));
                     }
                 }
                 s if !s.is_final() => {
-                    if theme::ghost_button(ui, &p, "Annuler", p.muted).clicked() {
+                    if theme::ghost_button(ui, &p, tr("Annuler"), p.muted).clicked() {
                         self.core.send(Cmd::Cancel(t.id));
                     }
                     // Pause : libère la connexion, reprend plus tard là où on s'était arrêté
                     if t.paused_me {
-                        if theme::ghost_button(ui, &p, "Reprendre", p.accent).clicked() {
+                        if theme::ghost_button(ui, &p, tr("Reprendre"), p.accent).clicked() {
                             self.core.send(Cmd::Resume(t.id));
                         }
-                    } else if t.can_pause && theme::ghost_button(ui, &p, "Pause", p.text).clicked() {
+                    } else if t.can_pause && theme::ghost_button(ui, &p, tr("Pause"), p.text).clicked() {
                         self.core.send(Cmd::Pause(t.id));
                     }
                 }
@@ -812,14 +1332,14 @@ impl App {
                         let missing = |s: &Self| {
                             s.local_notice(&format!("« {} » n'est plus à cet endroit (déplacé ou supprimé)", t.name), true);
                         };
-                        if theme::ghost_button(ui, &p, "Dans le dossier", p.text).clicked() {
+                        if theme::ghost_button(ui, &p, tr("Dans le dossier"), p.text).clicked() {
                             if path.exists() {
                                 reveal(path);
                             } else {
                                 missing(self);
                             }
                         }
-                        if theme::ghost_button(ui, &p, "Ouvrir", p.text).clicked() {
+                        if theme::ghost_button(ui, &p, tr("Ouvrir"), p.text).clicked() {
                             if !path.exists() {
                                 missing(self);
                             } else if confirm_open(path, &t.peer) {
@@ -832,7 +1352,6 @@ impl App {
             });
         });
 
-        // Barre de progression seulement pendant le transfert
         if matches!(t.status, Status::Transferring | Status::Interrupted | Status::Paused) {
             ui.add_space(4.0);
             let frac = if t.size == 0 { 1.0 } else { done as f32 / t.size as f32 };
@@ -847,7 +1366,7 @@ impl App {
                         let speed = moved / secs;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let rest = fmt_duration((t.size - done) as f64 / speed);
-                            ui.label(RichText::new(format!("{}/s · reste {rest}", fmt_size(speed as u64))).small().color(p.muted));
+                            ui.label(RichText::new(trf("{}/s · reste {}", &[&fmt_size(speed as u64), &rest])).small().color(p.muted));
                         });
                     }
                 }
@@ -891,16 +1410,15 @@ impl App {
     fn close_friends(&mut self) {
         self.friends_open = false;
         self.adding = false;
-        self.pending.clear();
     }
 
     fn friends_content(&mut self, ui: &mut egui::Ui, v: &View) {
         let p = self.p;
         let w = ui.available_width();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Amis").font(title_font(20.0)));
+            ui.label(RichText::new(tr("Amis")).font(title_font(20.0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let x = ui.add(egui::Button::new(RichText::new("✕").size(15.0).color(p.muted)).frame(false)).on_hover_text("Fermer (Échap)");
+                let x = ui.add(egui::Button::new(RichText::new("✕").size(15.0).color(p.muted)).frame(false)).on_hover_text(tr("Fermer (Échap)"));
                 if x.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.close_friends();
                 }
@@ -908,20 +1426,8 @@ impl App {
         });
         ui.add_space(8.0);
 
-        // Fichiers en attente d'un destinataire
-        if !self.pending.is_empty() {
-            let first = self.pending[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let more = if self.pending.len() > 1 { format!(" et {} autre(s)", self.pending.len() - 1) } else { String::new() };
-            theme::card(ui, &p, true, |ui| {
-                ui.label(RichText::new("À qui envoyer ?").font(title_font(15.0)));
-                ui.label(RichText::new(format!("« {first} »{more} : choisissez un ami ci-dessous.")).small().color(p.muted));
-            });
-            ui.add_space(8.0);
-        }
-
-        // Ajouter un ami : replié par défaut
-        let label = if self.adding { "Ajouter un ami  ▴" } else { "+  Ajouter un ami" };
-        if theme::ghost_button_sized(ui, &p, label, p.text, Some(w)).clicked() {
+        let label = if self.adding { format!("{}  ▴", tr("Ajouter un ami")) } else { format!("+  {}", tr("Ajouter un ami")) };
+        if theme::ghost_button_sized(ui, &p, &label, p.text, Some(w)).clicked() {
             self.adding = !self.adding;
         }
         if self.adding {
@@ -933,26 +1439,26 @@ impl App {
             ui.set_width(w);
             if !v.requests_in.is_empty() {
                 ui.add_space(14.0);
-                theme::section(ui, &p, &format!("Demandes · {}", v.requests_in.len()));
+                theme::section(ui, &p, &trf("Demandes · {}", &[&v.requests_in.len()]));
                 for r in &v.requests_in {
                     ui.horizontal(|ui| {
                         theme::avatar(ui, &p, &r.name, 32.0, None);
-                        ui.label(RichText::new(&r.name).font(title_font(14.5))).on_hover_text(format!("Empreinte : {}", r.fingerprint));
+                        ui.label(RichText::new(&r.name).font(title_font(14.5))).on_hover_text(trf("Empreinte : {}", &[&r.fingerprint]));
                         if r.similar.is_some() {
                             ui.label(RichText::new("⚠").color(p.warn));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::ghost_button(ui, &p, "✕", p.muted).on_hover_text("Refuser").clicked() {
+                            if theme::ghost_button(ui, &p, "✕", p.muted).on_hover_text(tr("Refuser")).clicked() {
                                 self.core.send(Cmd::RespondRequest { user: r.id.clone(), accept: false });
                             }
-                            if theme::primary_button(ui, &p, "Accepter", true, None).clicked() {
+                            if theme::primary_button(ui, &p, tr("Accepter"), true, None).clicked() {
                                 self.core.send(Cmd::RespondRequest { user: r.id.clone(), accept: true });
                             }
                         });
                     });
                     // Quelqu'un qui prend le nom d'un ami : à vérifier avant d'accepter
                     if let Some(s) = &r.similar {
-                        ui.label(RichText::new(format!("Nom proche de : {s}. Vérifiez que c'est bien une nouvelle personne (demandez-lui de vive voix) avant d'accepter.")).small().color(p.warn));
+                        ui.label(RichText::new(trf("Nom proche de : {}. Vérifiez que c'est bien une nouvelle personne (demandez-lui de vive voix) avant d'accepter.", &[s])).small().color(p.warn));
                     }
                     ui.add_space(4.0);
                 }
@@ -966,7 +1472,7 @@ impl App {
                     continue;
                 }
                 ui.add_space(14.0);
-                theme::section(ui, &p, &format!("{title} · {}", list.len()));
+                theme::section(ui, &p, &format!("{} · {}", tr(title), list.len()));
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for f in &list {
                     self.friend_row(ui, v, f);
@@ -974,18 +1480,18 @@ impl App {
             }
             if v.friends.is_empty() && v.requests_in.is_empty() {
                 ui.add_space(18.0);
-                ui.label(RichText::new("Pas encore d'amis. Ajoutez-en un avec son lien, ou envoyez-lui le vôtre.").small().color(p.muted));
+                ui.label(RichText::new(tr("Pas encore d'amis. Ajoutez-en un avec son lien, ou envoyez-lui le vôtre.")).small().color(p.muted));
             }
             if !v.requests_out.is_empty() {
                 ui.add_space(14.0);
-                theme::section(ui, &p, "Demandes envoyées");
+                theme::section(ui, &p, tr("Demandes envoyées"));
                 // Chacune peut être retirée (mauvais lien, personne qui ne répond pas)
                 for (name, delivered, id) in &v.requests_out {
                     ui.horizontal(|ui| {
-                        let state = if *delivered { "attend sa réponse" } else { "pas encore arrivée" };
+                        let state = if *delivered { tr("attend sa réponse") } else { tr("pas encore arrivée") };
                         ui.label(RichText::new(format!("{name} · {state}")).small().color(p.muted));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let r = ui.add(egui::Button::new(RichText::new("Retirer").small().color(p.muted)).frame(false));
+                            let r = ui.add(egui::Button::new(RichText::new(tr("Retirer")).small().color(p.muted)).frame(false));
                             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 self.core.send(Cmd::CancelRequest(id.clone()));
                             }
@@ -1005,9 +1511,9 @@ impl App {
             let mut go = false;
             ui.horizontal(|ui| {
                 let can = !self.add_input.trim().is_empty();
-                let r = ui.add(theme::field(&mut self.add_input, "Lien de votre ami", &p).desired_width(inner - 86.0));
+                let r = ui.add(theme::field(&mut self.add_input, tr("Lien de votre ami"), &p).desired_width(inner - 86.0));
                 go = can && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if theme::primary_button(ui, &p, "Ajouter", can, Some(78.0)).clicked() && can {
+                if theme::primary_button(ui, &p, tr("Ajouter"), can, Some(78.0)).clicked() && can {
                     go = true;
                 }
             });
@@ -1018,22 +1524,22 @@ impl App {
             // Le mien : à copier ; un lien expiré ne doit plus pouvoir l'être, on en propose un nouveau
             match v.invite.as_ref().filter(|(_, exp)| *exp > unix_now() + 60) {
                 None => {
-                    if theme::ghost_button_sized(ui, &p, "Créer mon lien d'ami", p.text, Some(inner)).clicked() {
+                    if theme::ghost_button_sized(ui, &p, tr("Créer mon lien d'ami"), p.text, Some(inner)).clicked() {
                         self.core.send(Cmd::CreateInvite);
                     }
                 }
                 Some((link, expires)) => {
                     let left = fmt_duration(expires.saturating_sub(unix_now()) as f64);
-                    let copy = theme::ghost_button_sized(ui, &p, "Copier mon lien d'ami", p.text, Some(inner)).on_hover_text(format!("Valable encore {left}"));
+                    let copy = theme::ghost_button_sized(ui, &p, tr("Copier mon lien d'ami"), p.text, Some(inner)).on_hover_text(trf("Valable encore {}", &[&left]));
                     if copy.clicked() {
                         ui.ctx().copy_text(link.clone());
                         self.local_notice("Lien d'ami copié", false);
                     }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Valable {left}")).small().color(p.muted));
+                        ui.label(RichText::new(trf("Valable {}", &[&left])).small().color(p.muted));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let r = ui.add(egui::Button::new(RichText::new("Désactiver").small().color(p.muted)).frame(false));
-                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Votre lien ne fonctionnera plus").clicked() {
+                            let r = ui.add(egui::Button::new(RichText::new(tr("Désactiver")).small().color(p.muted)).frame(false));
+                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Votre lien ne fonctionnera plus")).clicked() {
                                 self.core.send(Cmd::RevokeInvites);
                             }
                         });
@@ -1046,7 +1552,7 @@ impl App {
 
     fn friend_row(&mut self, ui: &mut egui::Ui, v: &View, f: &FriendView) {
         let p = self.p;
-        let sel = self.selected.as_deref() == Some(f.id.as_str());
+        let sel = self.selected.contains(&f.id);
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
         let hovered = resp.hovered();
         {
@@ -1058,31 +1564,42 @@ impl App {
             }
         }
         let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
-        theme::avatar(&mut child, &p, &f.name, 32.0, Some(f.online));
+        theme::avatar(&mut child, &p, &f.name, 32.0, Some(Dot::of(f.online, f.presence)));
         child.add_space(4.0);
         child.label(RichText::new(&f.name).font(title_font(14.5)).color(if f.online { p.text } else { p.muted }));
-        if let Some(s) = &f.similar {
-            child.label(RichText::new("⚠").small().color(p.warn)).on_hover_text(format!("Nom proche de : {s}. Le début de l'empreinte les distingue ; vous pouvez le renommer (•••)."));
+        if f.online && matches!(f.presence, Presence::Away | Presence::Busy) {
+            child.label(RichText::new(tr(f.presence.label())).small().color(p.muted));
         }
-        let mut info = false;
+        if let Some(s) = &f.similar {
+            child.label(RichText::new("⚠").small().color(p.warn)).on_hover_text(trf("Nom proche de : {}. Le début de l'empreinte les distingue ; vous pouvez le renommer (•••).", &[s]));
+        }
+        let (mut info, mut toggle) = (false, false);
+        let only = sel && self.selected.len() == 1;
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if hovered || self.details.as_deref() == Some(f.id.as_str()) {
-                let r = ui.add(egui::Button::new(RichText::new("•••").size(13.0).color(p.muted)).frame(false)).on_hover_text("Sécurité et options");
+                let r = ui.add(egui::Button::new(RichText::new("•••").size(13.0).color(p.muted)).frame(false)).on_hover_text(tr("Sécurité et options"));
                 info = r.clicked();
+                // Plusieurs destinataires : « + » ajoute cet ami, « − » le retire
+                if !only {
+                    let (sym, tip) = if sel { ("−", tr("Retirer des destinataires")) } else { ("+", tr("Ajouter aux destinataires")) };
+                    let r = ui.add(egui::Button::new(RichText::new(sym).size(17.0).color(p.accent)).frame(false)).on_hover_text(tip);
+                    toggle = r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                }
             } else if sel {
                 ui.label(RichText::new("✔").color(p.accent));
             }
         });
         if info {
             self.details = Some(f.id.clone());
-            // Fichiers en attente d'un destinataire abandonnés avec le panneau (sinon ils
-            // réapparaîtraient bien plus tard, à la prochaine ouverture)
             self.close_friends();
-        } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            self.selected = Some(f.id.clone());
-            if !self.pending.is_empty() {
-                self.core.send(Cmd::Send { to: f.id.clone(), paths: std::mem::take(&mut self.pending) });
+        } else if toggle {
+            if sel {
+                self.selected.retain(|s| s != &f.id);
+            } else {
+                self.selected.push(f.id.clone());
             }
+        } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.selected = vec![f.id.clone()];
             self.close_friends();
         }
         let _ = v;
@@ -1105,15 +1622,20 @@ impl App {
             .id(egui::Id::unique("fenetre-ami"))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    theme::avatar(ui, &p, &f.name, 44.0, Some(f.online));
+                    theme::avatar(ui, &p, &f.name, 44.0, Some(Dot::of(f.online, f.presence)));
                     ui.add_space(4.0);
+                    if f.online {
+                        theme::tag(ui, &p, tr(f.presence.label()), theme::presence_color(&p, f.presence));
+                    } else {
+                        theme::tag(ui, &p, tr("Hors ligne"), p.muted);
+                    }
                     match f.status {
-                        KeyStatus::Verified => theme::tag(ui, &p, "Clé vérifiée", p.accent),
-                        KeyStatus::Trusted => theme::tag(ui, &p, "Clé non vérifiée", p.warn),
+                        KeyStatus::Verified => theme::tag(ui, &p, tr("Clé vérifiée"), p.accent),
+                        KeyStatus::Trusted => theme::tag(ui, &p, tr("Clé non vérifiée"), p.warn),
                     };
                 });
                 ui.add_space(6.0);
-                theme::section(ui, &p, "Nom affiché");
+                theme::section(ui, &p, tr("Nom affiché"));
                 if self.rename.as_ref().is_none_or(|(id, _)| id != &f.id) {
                     self.rename = Some((f.id.clone(), f.alias.clone().unwrap_or_else(|| f.own_name.clone())));
                 }
@@ -1123,7 +1645,7 @@ impl App {
                         let r = ui.add(theme::field(text, &f.own_name, &p).desired_width(220.0));
                         go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let changed = text.trim() != f.alias.as_deref().unwrap_or(&f.own_name);
-                        if theme::ghost_button(ui, &p, "Renommer", p.text).clicked() && changed {
+                        if theme::ghost_button(ui, &p, tr("Renommer"), p.text).clicked() && changed {
                             go = true;
                         }
                     });
@@ -1133,30 +1655,28 @@ impl App {
                 }
                 // (Visible seulement chez vous)
                 if f.alias.is_some() {
-                    ui.label(RichText::new(format!("Son nom : {}", f.own_name)).small().color(p.muted));
+                    ui.label(RichText::new(trf("Son nom : {}", &[&f.own_name])).small().color(p.muted));
                 }
                 if let Some(s) = &f.similar {
-                    ui.label(RichText::new(format!("⚠ Nom proche de : {s}")).small().color(p.warn));
+                    ui.label(RichText::new(trf("⚠ Nom proche de : {}", &[s])).small().color(p.warn));
                 }
                 ui.add_space(6.0);
-                theme::section(ui, &p, "Numéro de sécurité");
-                ui.label(RichText::new(&f.safety).font(title_font(17.0)).extra_letter_spacing(0.5)).on_hover_text(format!("Empreinte de sa clé : {}", f.fingerprint));
-                ui.label(RichText::new("Le même chez vous deux : comparez-le de vive voix.").small().color(p.muted));
+                theme::section(ui, &p, tr("Numéro de sécurité"));
+                ui.label(RichText::new(&f.safety).font(title_font(17.0)).extra_letter_spacing(0.5)).on_hover_text(trf("Empreinte de sa clé : {}", &[&f.fingerprint]));
+                ui.label(RichText::new(tr("Le même chez vous deux : comparez-le de vive voix.")).small().color(p.muted));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if f.status == KeyStatus::Trusted && theme::primary_button(ui, &p, "Les numéros correspondent", true, None).clicked() {
+                    if f.status == KeyStatus::Trusted && theme::primary_button(ui, &p, tr("Les numéros correspondent"), true, None).clicked() {
                         self.core.send(Cmd::MarkVerified(f.id.clone()));
                     }
                     if self.confirm_remove.as_deref() == Some(f.id.as_str()) {
-                        if theme::ghost_button(ui, &p, "Confirmer le retrait", p.danger).clicked() {
+                        if theme::ghost_button(ui, &p, tr("Confirmer le retrait"), p.danger).clicked() {
                             self.core.send(Cmd::RemoveFriend(f.id.clone()));
                             self.confirm_remove = None;
                             self.details = None;
-                            if self.selected.as_deref() == Some(f.id.as_str()) {
-                                self.selected = None;
-                            }
+                            self.selected.retain(|s| s != &f.id);
                         }
-                    } else if theme::ghost_button(ui, &p, "Retirer des amis", p.muted).clicked() {
+                    } else if theme::ghost_button(ui, &p, tr("Retirer des amis"), p.muted).clicked() {
                         self.confirm_remove = Some(f.id.clone());
                     }
                 });
@@ -1169,6 +1689,24 @@ impl App {
     }
 
 
+    /// Bouton d'une notification : `senddirect:accepter/<id>/<clé>` (ou refuser, ouvrir).
+    fn notification_action(&mut self, ctx: &egui::Context, url: &str) {
+        let Some((verb, id)) = parse_action(url, &self.action_key) else { return };
+        let (t, s) = {
+            let m = self.core.lock();
+            (m.transfers.iter().find(|t| t.id == id && t.status == Status::Incoming).cloned(), m.settings.clone())
+        };
+        match (verb, t) {
+            ("accepter", Some(t)) => self.accept(&t, &s),
+            ("refuser", Some(t)) => self.core.send(Cmd::Decline(t.id)),
+            _ => {}
+        }
+        if verb != "refuser" {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
     fn accept(&mut self, t: &TransferView, s: &Settings) {
         if !s.ask_each_time {
             self.core.send(Cmd::Accept { id: t.id, dest: None });
@@ -1180,9 +1718,9 @@ impl App {
         }
         // Dossier reçu : on choisit où le placer (il garde son nom et sa structure)
         let dest = if t.folder.is_some() {
-            dialog.set_title(format!("Où placer le dossier « {} » ?", t.name)).pick_folder()
+            dialog.set_title(trf("Où placer le dossier « {} » ?", &[&t.name])).pick_folder()
         } else {
-            dialog.set_title(format!("Enregistrer « {} »", t.name)).set_file_name(&t.name).save_file()
+            dialog.set_title(trf("Enregistrer « {} »", &[&t.name])).set_file_name(&t.name).save_file()
         };
         if let Some(dest) = dest {
             self.core.send(Cmd::Accept { id: t.id, dest: Some(dest) });
@@ -1196,7 +1734,7 @@ impl App {
         }
         let p = self.p;
         let mut open = true;
-        egui::Window::new(RichText::new("Historique").font(title_font(18.0)))
+        egui::Window::new(RichText::new(tr("Historique")).font(title_font(18.0)))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1205,14 +1743,14 @@ impl App {
             .id(egui::Id::unique("fenetre-historique"))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(theme::field(&mut self.history_filter, "Rechercher un nom ou un ami", &p).desired_width(300.0));
+                    ui.add(theme::field(&mut self.history_filter, tr("Rechercher un nom ou un ami"), &p).desired_width(300.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !v.history.is_empty() {
                             // « tout » : même pendant une recherche, c'est tout l'historique qui part
                             let (text, color) = if self.confirm_clear_history {
-                                (format!("Confirmer : effacer les {}", v.history.len()), p.danger)
+                                (trf("Confirmer : effacer les {}", &[&v.history.len()]), p.danger)
                             } else {
-                                ("Tout effacer".to_string(), p.muted)
+                                (tr("Tout effacer").to_string(), p.muted)
                             };
                             let text = text.as_str();
                             if theme::ghost_button(ui, &p, text, color).clicked() {
@@ -1231,7 +1769,7 @@ impl App {
                 if list.is_empty() {
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
-                        let t = if v.history.is_empty() { "Aucun transfert pour l'instant." } else { "Aucun résultat." };
+                        let t = if v.history.is_empty() { tr("Aucun transfert pour l'instant.") } else { tr("Aucun résultat.") };
                         ui.label(RichText::new(t).color(p.muted));
                     });
                     return;
@@ -1251,9 +1789,9 @@ impl App {
                                 // (De la place reste pour « Dans le dossier »)
                                 ui.set_max_width((ui.available_width() - 150.0).max(140.0));
                                 ui.add(egui::Label::new(RichText::new(&h.name).font(title_font(14.0))).truncate()).on_hover_text(&h.name);
-                                let who = if h.incoming { format!("de {}", h.peer) } else { format!("à {}", h.peer) };
+                                let who = if h.incoming { trf("de {}", &[&h.peer]) } else { trf("à {}", &[&h.peer]) };
                                 let size = match h.folder {
-                                    Some((f, _)) => format!("dossier, {f} fichier{} · {}", if f > 1 { "s" } else { "" }, fmt_size(h.size)),
+                                    Some((f, _)) => trf(if f > 1 { "dossier · {} fichiers · {}" } else { "dossier · {} fichier · {}" }, &[&f, &fmt_size(h.size)]),
                                     None => fmt_size(h.size),
                                 };
                                 ui.horizontal(|ui| {
@@ -1261,18 +1799,18 @@ impl App {
                                     ui.label(RichText::new(format!("{who} · {size} · {} · ", fmt_when(h.at, now, local_offset_at(h.at), now_offset))).small().color(p.muted));
                                     let color = if h.ok { p.accent } else if h.text.starts_with("Échec") { p.danger } else { p.warn };
                                     // (seulement la première lettre : les noms et chemins gardent leur casse)
-                                    let state = if h.ok { "terminé".to_string() } else { lower_first(&h.text) };
-                                    ui.add(egui::Label::new(RichText::new(state).small().color(color)).truncate()).on_hover_text(&h.text);
+                                    let state = if h.ok { tr("terminé").to_string() } else { lower_first(&i18n::text(&h.text)) };
+                                    ui.add(egui::Label::new(RichText::new(state).small().color(color)).truncate()).on_hover_text(i18n::text(&h.text).into_owned());
                                 });
                             });
                             if let Some(path) = &h.path {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if path.exists() {
-                                        if theme::ghost_button(ui, &p, "Dans le dossier", p.text).clicked() {
+                                        if theme::ghost_button(ui, &p, tr("Dans le dossier"), p.text).clicked() {
                                             reveal(path);
                                         }
                                     } else {
-                                        ui.label(RichText::new("déplacé ou supprimé").small().color(p.muted));
+                                        ui.label(RichText::new(tr("déplacé ou supprimé")).small().color(p.muted));
                                     }
                                 });
                             }
@@ -1300,7 +1838,7 @@ impl App {
         let mut save = false;
         let mut pwd = false;
         let mut logout = false;
-        egui::Window::new(RichText::new("Paramètres").font(title_font(18.0)))
+        egui::Window::new(RichText::new(tr("Paramètres")).font(title_font(18.0)))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1313,7 +1851,7 @@ impl App {
                 let tab = &mut self.settings_tab;
                 ui.horizontal(|ui| {
                     for (i, name) in ["Général", "Apparence", "Compte"].into_iter().enumerate() {
-                        if tab_button(ui, &p, name, *tab == i).clicked() {
+                        if tab_button(ui, &p, tr(name), *tab == i).clicked() {
                             *tab = i;
                         }
                     }
@@ -1331,60 +1869,82 @@ impl App {
                     self_account(ui, &p, v, &mut self.pwd_old, &mut self.pwd_new, &mut self.pwd_new2, &mut pwd, &mut logout, self.updates.as_ref(), self.core.config_dir());
                     return;
                 }
-                egui::Grid::new("params").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Réception").color(p.muted));
-                    ui.horizontal(|ui| {
-                        ui.label(short_path(&draft.download_dir)).on_hover_text(draft.download_dir.display().to_string());
-                        if theme::ghost_button(ui, &p, "Changer…", p.text).clicked() {
+                // Rubriques titrées, chaque réglage dit concrètement ce qu'il fait
+                ui.spacing_mut().item_spacing.y = 6.0;
+                theme::section(ui, &p, tr("Fichiers reçus"));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("Dossier de réception")).color(p.muted));
+                    ui.label(short_path(&draft.download_dir)).on_hover_text(draft.download_dir.display().to_string());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::ghost_button(ui, &p, tr("Changer…"), p.text).clicked() {
                             if let Some(d) = rfd::FileDialog::new().set_directory(&draft.download_dir).pick_folder() {
                                 draft.download_dir = d;
                             }
                         }
                     });
-                    ui.end_row();
+                });
+                ui.checkbox(&mut draft.ask_each_time, tr("Choisir l'emplacement à chaque réception"))
+                    .on_hover_text(tr("Sinon, les fichiers acceptés sont enregistrés directement dans le dossier de réception."));
+                ui.checkbox(&mut draft.open_when_done, tr("Afficher le fichier dans l'Explorateur une fois reçu"));
 
-                    ui.label("");
-                    ui.checkbox(&mut draft.ask_each_time, "Demander où enregistrer");
-                    ui.end_row();
+                ui.add_space(10.0);
+                theme::section(ui, &p, tr("Notifications et démarrage"));
+                ui.checkbox(&mut draft.notifications, tr("M'avertir des fichiers et demandes d'ami reçus"))
+                    .on_hover_text(tr("Notification Windows, même quand l'application est réduite"));
+                if update::store_install() {
+                    // Paquet du Store : le lancement au démarrage se règle dans Windows
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Lancer au démarrage de Windows"));
+                        if theme::ghost_button(ui, &p, tr("Réglages Windows…"), p.text).on_hover_text(tr("Paramètres › Applications › Démarrage")).clicked() {
+                            let _ = std::process::Command::new("explorer").arg("ms-settings:startupapps").spawn();
+                        }
+                    });
+                } else {
+                    ui.checkbox(&mut draft.start_with_windows, tr("Lancer au démarrage de Windows"));
+                    ui.checkbox(&mut draft.context_menu, tr("Envoyer un fichier par clic droit dans l'Explorateur"))
+                        .on_hover_text(tr("Ajoute « Envoyer avec SendDirect » quand vous faites un clic droit sur un fichier ou un dossier (Windows 11 : dans « Afficher d'autres options »)."));
+                }
 
-                    ui.label("");
-                    ui.checkbox(&mut draft.open_when_done, "Ouvrir le dossier à la réception");
-                    ui.end_row();
+                ui.add_space(10.0);
+                theme::section(ui, &p, tr("Liens d'ami"));
+                ui.horizontal(|ui| {
+                    ui.label(tr("Durée de validité de mon lien d'ami"));
+                    ui.add(egui::DragValue::new(&mut draft.invite_hours).range(1..=720).suffix(tr(" heures")));
+                });
+                ui.checkbox(&mut draft.single_use_links, tr("Un lien ne sert qu'à une seule personne"))
+                    .on_hover_text(tr("Dès que vous acceptez la demande d'ami, le lien ne fonctionne plus : personne d'autre ne peut s'en servir."));
 
-                    ui.label(RichText::new("Windows").color(p.muted));
-                    ui.checkbox(&mut draft.notifications, "Notifications").on_hover_text("Quand quelqu'un veut vous envoyer un fichier ou devenir votre ami");
-                    ui.end_row();
-
-                    ui.label("");
-                    if update::store_install() {
-                        // Paquet du Store : le lancement au démarrage se règle dans Windows
-                        ui.horizontal(|ui| {
-                            ui.label("Lancer au démarrage");
-                            if theme::ghost_button(ui, &p, "Réglages Windows…", p.text).on_hover_text("Paramètres › Applications › Démarrage").clicked() {
-                                let _ = std::process::Command::new("explorer").arg("ms-settings:startupapps").spawn();
-                            }
-                        });
-                    } else {
-                        ui.checkbox(&mut draft.start_with_windows, "Lancer au démarrage");
-                    }
-                    ui.end_row();
-
-                    ui.label(RichText::new("Liens d'ami").color(p.muted)).on_hover_text("Durée de validité de votre lien d'ami");
-                    ui.add(egui::DragValue::new(&mut draft.invite_hours).range(1..=720).suffix(" h"));
-                    ui.end_row();
+                ui.add_space(10.0);
+                theme::section(ui, &p, tr("Langue"));
+                ui.horizontal(|ui| {
+                    ui.label(tr("Langue de l'application"));
+                    let auto = tr("Automatique (Windows)");
+                    let shown = draft.language.map_or(auto, Lang::native_name);
+                    egui::ComboBox::from_id_salt("langue").selected_text(shown).width(200.0).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.language, None, auto);
+                        for l in Lang::ALL {
+                            ui.selectable_value(&mut draft.language, Some(l), l.native_name());
+                        }
+                    });
                 });
                 });
                 // « Enregistrer » sous chaque onglet (sauf Compte : ses actions sont immédiates)
                 if tab != 2 {
                     ui.add_space(8.0);
                     let changed = *draft != v.settings;
-                    if theme::primary_button(ui, &p, "Enregistrer", changed, None).clicked() {
+                    if theme::primary_button(ui, &p, tr("Enregistrer"), changed, None).clicked() {
                         save = true;
                     }
                 }
             });
         if save {
             if let Some(mut d) = self.draft.clone() {
+                if d.context_menu != v.settings.context_menu {
+                    if let Err(e) = notify::set_context_menu(d.context_menu, tr("Envoyer avec SendDirect")) {
+                        self.local_notice(&e.to_string(), true);
+                        d.context_menu = v.settings.context_menu;
+                    }
+                }
                 if d.start_with_windows != v.settings.start_with_windows {
                     if let Err(e) = notify::set_autostart(d.start_with_windows) {
                         self.local_notice(&e.to_string(), true);
@@ -1403,11 +1963,13 @@ impl App {
         if logout {
             self.core.send(Cmd::Logout);
             // Rien du compte précédent ne doit rester à l'écran
-            self.selected = None;
+            self.selected.clear();
+            self.text_draft.clear();
+            self.text_title.clear();
+            self.attach.clear();
             self.settings_open = false;
             self.friends_open = false;
             self.adding = false;
-            self.pending.clear();
             self.details = None;
             self.confirm_remove = None;
             self.add_input.clear();
@@ -1456,7 +2018,7 @@ impl App {
                             ui.set_max_width(372.0);
                             ui.horizontal_top(|ui| {
                                 ui.label(RichText::new(if *error { "⚠" } else { "✔" }).font(title_font(15.0)).color(c));
-                                ui.add(egui::Label::new(RichText::new(text).color(p.text)).wrap());
+                                ui.add(egui::Label::new(RichText::new(i18n::text(text).into_owned()).color(p.text)).wrap());
                             });
                         });
                 });
@@ -1467,6 +2029,74 @@ impl App {
 }
 
 impl App {
+    /// Choix du statut sous l'avatar : en ligne, absent, ne pas déranger, invisible.
+    fn status_popup(&mut self, ctx: &egui::Context, v: &View) {
+        if !self.status_menu {
+            return;
+        }
+        let Some(me) = v.me.clone() else {
+            self.status_menu = false;
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.status_menu = false;
+            return;
+        }
+        let p = self.p;
+        let current = v.settings.presence;
+        let anchor = self.status_at;
+        const W: f32 = 250.0;
+        let x = (anchor.right() - W - 20.0).max(8.0);
+        let mut chosen = None;
+        let area = egui::Area::new(egui::Id::unique("menu-statut")).order(egui::Order::Foreground).fixed_pos(pos2(x, anchor.bottom() + 8.0)).show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.line_strong))
+                .corner_radius(14)
+                .inner_margin(egui::Margin::same(10))
+                .shadow(egui::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(180) })
+                .show(ui, |ui| {
+                    ui.set_width(W);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        let dot = Dot::of(v.conn == ConnState::Connected, v.shown);
+                        theme::avatar(ui, &p, &me.name, 38.0, Some(dot));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add(egui::Label::new(RichText::new(&me.name).font(title_font(15.0))).truncate());
+                            // Absent automatique : dit pourquoi
+                            let label = if v.shown != current { tr("Absent (PC inutilisé)") } else { tr(current.label()) };
+                            ui.label(RichText::new(label).small().color(theme::presence_color(&p, v.shown)));
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let (line, _) = ui.allocate_exact_size(vec2(W, 1.0), Sense::hover());
+                    ui.painter().rect_filled(line, 0.0, p.line);
+                    ui.add_space(4.0);
+                    theme::section(ui, &p, tr("Statut"));
+                    for pr in Presence::ALL {
+                        if presence_row(ui, &p, pr, pr == current).clicked() {
+                            chosen = Some(pr);
+                        }
+                    }
+                });
+        });
+        ctx.move_to_top(area.response.layer_id);
+        if let Some(pr) = chosen {
+            if pr != current {
+                self.core.send(Cmd::SetPresence(pr));
+            }
+            self.status_menu = false;
+            return;
+        }
+        // Un clic ailleurs referme le menu (un clic sur l'avatar le referme aussi, par lui-même)
+        let menu = area.response.rect;
+        let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|pos| !menu.contains(pos) && !anchor.contains(pos)));
+        if outside {
+            self.status_menu = false;
+        }
+    }
+
     /// Fermeture demandée pendant un transfert : fermer quand même, réduire ou rester.
     fn close_window(&mut self, ctx: &egui::Context, v: &View) {
         if !self.confirm_close {
@@ -1479,7 +2109,7 @@ impl App {
             ui.allocate_rect(screen, Sense::click());
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(170));
         });
-        let dialog = egui::Window::new(RichText::new(if n > 1 { "Des transferts sont en cours" } else { "Un transfert est en cours" }).font(title_font(18.0)))
+        let dialog = egui::Window::new(RichText::new(tr(if n > 1 { "Des transferts sont en cours" } else { "Un transfert est en cours" })).font(title_font(18.0)))
             .id(egui::Id::unique("fenetre-fermeture"))
             .collapsible(false)
             .resizable(false)
@@ -1488,23 +2118,23 @@ impl App {
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 let text = if n > 1 {
-                    format!("Fermer l'application coupe les {n} transferts en cours : ils reprendront là où ils en étaient, mais seulement quand elle sera rouverte des deux côtés.")
+                    trf("Fermer l'application coupe les {} transferts en cours : ils reprendront là où ils en étaient, mais seulement quand elle sera rouverte des deux côtés.", &[&n])
                 } else {
-                    "Fermer l'application coupe le transfert : il reprendra là où il en était, mais seulement quand elle sera rouverte des deux côtés.".to_string()
+                    tr("Fermer l'application coupe le transfert : il reprendra là où il en était, mais seulement quand elle sera rouverte des deux côtés.").to_string()
                 };
                 ui.label(RichText::new(text).color(p.text));
                 ui.add_space(4.0);
-                ui.label(RichText::new("Réduire la fenêtre laisse continuer les transferts.").small().color(p.muted));
+                ui.label(RichText::new(tr("Réduire la fenêtre laisse continuer les transferts.")).small().color(p.muted));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if theme::primary_button(ui, &p, "Réduire", true, None).clicked() {
+                    if theme::primary_button(ui, &p, tr("Réduire"), true, None).clicked() {
                         self.confirm_close = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     }
-                    if theme::ghost_button(ui, &p, "Rester", p.text).clicked() {
+                    if theme::ghost_button(ui, &p, tr("Rester"), p.text).clicked() {
                         self.confirm_close = false;
                     }
-                    if theme::ghost_button(ui, &p, "Fermer quand même", p.danger).clicked() {
+                    if theme::ghost_button(ui, &p, tr("Fermer quand même"), p.danger).clicked() {
                         self.confirm_close = false;
                         self.close_ok = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1525,25 +2155,25 @@ impl App {
             ui.allocate_rect(screen, Sense::click());
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(190));
         });
-        let dialog = egui::Window::new(RichText::new("Un problème est survenu").font(title_font(18.0)))
+        let dialog = egui::Window::new(RichText::new(tr("Un problème est survenu")).font(title_font(18.0)))
             .collapsible(false)
             .resizable(false)
             .order(egui::Order::Foreground)
             .default_width(420.0)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(RichText::new("La partie réseau de l'application s'est arrêtée. Redémarrez-la : vos amis et vos transferts en cours sont conservés et reprendront.").color(p.text));
+                ui.label(RichText::new(tr("La partie réseau de l'application s'est arrêtée. Redémarrez-la : vos amis et vos transferts en cours sont conservés et reprendront.")).color(p.text));
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("Détail : {why}")).small().color(p.muted));
+                ui.label(RichText::new(trf("Détail : {}", &[&i18n::text(why)])).small().color(p.muted));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if theme::primary_button(ui, &p, "Redémarrer", true, None).clicked() {
+                    if theme::primary_button(ui, &p, tr("Redémarrer"), true, None).clicked() {
                         // L'état est déjà enregistré ; la nouvelle copie attend que celle-ci se ferme
                         update::relaunch();
                         self.close_ok = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if theme::ghost_button(ui, &p, "Voir le rapport", p.text).clicked() {
+                    if theme::ghost_button(ui, &p, tr("Voir le rapport"), p.text).clicked() {
                         open_path(&tf_core::journal::dir(self.core.config_dir()));
                     }
                 });
@@ -1631,7 +2261,7 @@ impl App {
 
         // Outils : au-dessus du calque, déplaçables par leur titre
         let editing = ed.editing.is_some();
-        let tools = egui::Window::new(RichText::new("Personnaliser les halos").font(title_font(16.0)))
+        let tools = egui::Window::new(RichText::new(tr("Personnaliser les halos")).font(title_font(16.0)))
             .id(egui::Id::unique("outils-halos"))
             .collapsible(false)
             .resizable(false)
@@ -1641,11 +2271,11 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(250.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
-                ui.add(egui::Label::new(RichText::new("Cliquez sur l'application pour poser un halo. Cliquez sur un halo pour le choisir, faites-le glisser pour le déplacer.").small().color(p.muted)).wrap());
+                ui.add(egui::Label::new(RichText::new(tr("Cliquez sur l'application pour poser un halo. Cliquez sur un halo pour le choisir, faites-le glisser pour le déplacer.")).small().color(p.muted)).wrap());
                 ui.add_space(4.0);
                 match ed.selected.filter(|&i| i < ed.halos.len()) {
                     Some(i) => {
-                        theme::section(ui, &p, "Halo choisi");
+                        theme::section(ui, &p, tr("Halo choisi"));
                         ui.spacing_mut().slider_width = 150.0;
                         let h = &mut ed.halos[i];
                         let mut c = rgb(h.color);
@@ -1654,10 +2284,10 @@ impl App {
                         }
                         ui.horizontal(|ui| {
                             ui.spacing_mut().slider_width = 170.0;
-                            ui.label(RichText::new("Taille").color(p.muted));
+                            ui.label(RichText::new(tr("Taille")).color(p.muted));
                             ui.add(egui::Slider::new(&mut h.size, theme::HALO_MIN..=theme::HALO_MAX).show_value(false));
                         });
-                        if theme::ghost_button(ui, &p, "Supprimer ce halo", p.danger).clicked() {
+                        if theme::ghost_button(ui, &p, tr("Supprimer ce halo"), p.danger).clicked() {
                             ed.halos.remove(i);
                             ed.selected = None;
                         }
@@ -1665,23 +2295,23 @@ impl App {
                     None => {
                         let n = ed.halos.len();
                         let text = match n {
-                            0 => "Aucun halo pour l'instant.".to_string(),
-                            1 => "1 halo. Cliquez dessus pour changer sa couleur.".to_string(),
-                            _ => format!("{n} halos. Cliquez sur l'un d'eux pour changer sa couleur."),
+                            0 => tr("Aucun halo pour l'instant.").to_string(),
+                            1 => tr("1 halo. Cliquez dessus pour changer sa couleur.").to_string(),
+                            _ => trf("{} halos. Cliquez sur l'un d'eux pour changer sa couleur.", &[&n]),
                         };
                         ui.label(RichText::new(text).color(p.text));
                     }
                 }
                 ui.add_space(6.0);
-                theme::section(ui, &p, "Thème");
-                ui.add(theme::field(&mut ed.name, "Nom du thème", &p).desired_width(f32::INFINITY));
+                theme::section(ui, &p, tr("Thème"));
+                ui.add(theme::field(&mut ed.name, tr("Nom du thème"), &p).desired_width(f32::INFINITY));
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     let ok = !ed.halos.is_empty() && !ed.name.trim().is_empty();
-                    if theme::primary_button(ui, &p, if editing { "Enregistrer" } else { "Enregistrer le thème" }, ok, None).clicked() && ok {
+                    if theme::primary_button(ui, &p, if editing { tr("Enregistrer") } else { tr("Enregistrer le thème") }, ok, None).clicked() && ok {
                         save = true;
                     }
-                    if theme::ghost_button(ui, &p, "Annuler", p.text).clicked() {
+                    if theme::ghost_button(ui, &p, tr("Annuler"), p.text).clicked() {
                         cancel = true;
                     }
                 });
@@ -1748,15 +2378,15 @@ impl App {
                 // Prévenir : le redémarrage coupe les transferts (ils reprennent tout seuls ensuite)
                 let busy = self.core.lock().transfers.iter().any(|t| matches!(t.status, Status::Transferring | Status::Accepted));
                 let sub = if busy {
-                    "Les transferts en cours reprendront tout seuls après le redémarrage".to_string()
+                    tr("Les transferts en cours reprendront tout seuls après le redémarrage").to_string()
                 } else {
-                    format!("Vous avez la version {}", update::VERSION)
+                    trf("Vous avez la version {}", &[&update::VERSION])
                 };
-                (format!("Nouvelle version {} disponible", r.version), sub, Some(r.clone()))
+                (trf("Nouvelle version {} disponible", &[&r.version]), sub, Some(r.clone()))
             }
-            update::State::Downloading { release, .. } => (format!("Téléchargement de la version {}…", release.version), String::new(), None),
-            update::State::Installed => ("Mise à jour installée : redémarrage…".to_string(), String::new(), None),
-            update::State::Failed { release: Some(r), error } => ("La mise à jour n'a pas pu s'installer".to_string(), error.clone(), Some(r.clone())),
+            update::State::Downloading { release, .. } => (trf("Téléchargement de la version {}…", &[&release.version]), String::new(), None),
+            update::State::Installed => (tr("Mise à jour installée : redémarrage…").to_string(), String::new(), None),
+            update::State::Failed { release: Some(r), error } => (tr("La mise à jour n'a pas pu s'installer").to_string(), i18n::text(error).into_owned(), Some(r.clone())),
             _ => return,
         };
         {
@@ -1786,7 +2416,7 @@ impl App {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &state {
                         update::State::Available(_) => {
-                            if theme::primary_button(ui, &p, "Mettre à jour", true, None).clicked() {
+                            if theme::primary_button(ui, &p, tr("Mettre à jour"), true, None).clicked() {
                                 if let Some(r) = release.clone() {
                                     let c = ctx.clone();
                                     u.install(r, move || {
@@ -1795,15 +2425,15 @@ impl App {
                                     });
                                 }
                             }
-                            if theme::ghost_button(ui, &p, "Plus tard", p.muted).clicked() {
+                            if theme::ghost_button(ui, &p, tr("Plus tard"), p.muted).clicked() {
                                 u.dismiss();
                             }
                         }
                         update::State::Failed { .. } => {
-                            if theme::ghost_button(ui, &p, "Fermer", p.muted).clicked() {
+                            if theme::ghost_button(ui, &p, tr("Fermer"), p.muted).clicked() {
                                 u.dismiss();
                             }
-                            if theme::ghost_button(ui, &p, "Page de téléchargement", p.text).clicked() {
+                            if theme::ghost_button(ui, &p, tr("Page de téléchargement"), p.text).clicked() {
                                 if let Some(r) = &release {
                                     ctx.open_url(egui::OpenUrl::new_tab(&r.page));
                                 }
@@ -1824,7 +2454,7 @@ impl App {
                 if let update::State::Available(r) = &state {
                     if !r.notes.trim().is_empty() {
                         ui.add_space(4.0);
-                        egui::CollapsingHeader::new(RichText::new("Nouveautés").small().color(p.muted)).show(ui, |ui| {
+                        egui::CollapsingHeader::new(RichText::new(tr("Nouveautés")).small().color(p.muted)).show(ui, |ui| {
                             ui.label(RichText::new(r.notes.trim()).small().color(p.muted));
                         });
                     }
@@ -1865,10 +2495,10 @@ fn appearance(ui: &mut egui::Ui, p: &Palette, s: &mut Settings, editor: &mut Opt
     let (cp, cs) = theme::resolve(s.theme, &tf_core::Look { mode: LookMode::Couleur, ..s.look.clone() });
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        if mode_card(ui, p, w, &hs, hp.accent, "Halos", s.look.mode == LookMode::Halos).clicked() {
+        if mode_card(ui, p, w, &hs, hp.accent, tr("Halos"), s.look.mode == LookMode::Halos).clicked() {
             s.look.mode = LookMode::Halos;
         }
-        if mode_card(ui, p, w, &cs, cp.accent, "Couleur", s.look.mode == LookMode::Couleur).clicked() {
+        if mode_card(ui, p, w, &cs, cp.accent, tr("Couleur"), s.look.mode == LookMode::Couleur).clicked() {
             s.look.mode = LookMode::Couleur;
         }
     });
@@ -1928,11 +2558,11 @@ fn appearance(ui: &mut egui::Ui, p: &Palette, s: &mut Settings, editor: &mut Opt
     ui.add_space(4.0);
     if let Some(i) = s.look.custom.filter(|&i| i < s.look.saved.len()) {
         ui.horizontal(|ui| {
-            if theme::ghost_button(ui, p, "Modifier ce thème", p.text).clicked() {
+            if theme::ghost_button(ui, p, tr("Modifier ce thème"), p.text).clicked() {
                 let t = &s.look.saved[i];
                 *editor = Some(HaloEditor { halos: t.halos.clone(), selected: None, dragging: None, name: t.name.clone(), editing: Some(i) });
             }
-            if theme::ghost_button(ui, p, "Supprimer ce thème", p.danger).clicked() {
+            if theme::ghost_button(ui, p, tr("Supprimer ce thème"), p.danger).clicked() {
                 s.look.saved.remove(i);
                 s.look.custom = None;
             }
@@ -1944,7 +2574,7 @@ fn appearance(ui: &mut egui::Ui, p: &Palette, s: &mut Settings, editor: &mut Opt
             Some(t) => t.halos.clone(),
             None => theme::preset_halos(s.theme),
         };
-        let name = format!("Mon thème {}", s.look.saved.len() + 1);
+        let name = trf("Mon thème {}", &[&(s.look.saved.len() + 1)]);
         *editor = Some(HaloEditor { halos, selected: None, dragging: None, name, editing: None });
     }
 }
@@ -2004,7 +2634,7 @@ fn new_tile(ui: &mut egui::Ui, p: &Palette, w: f32) -> egui::Response {
         ui.painter().extend(egui::Shape::dashed_line(&[c[0], c[1]], Stroke::new(1.0, color), 4.0, 4.0));
     }
     ui.painter().text(r.center(), Align2::CENTER_CENTER, "+", title_font(22.0), if resp.hovered() { p.accent } else { p.muted });
-    ui.painter().text(pos2(r.center().x, r.bottom() + 10.0), Align2::CENTER_CENTER, "Personnaliser", egui::FontId::proportional(11.5), p.text);
+    ui.painter().text(pos2(r.center().x, r.bottom() + 10.0), Align2::CENTER_CENTER, tr("Personnaliser"), egui::FontId::proportional(11.5), p.text);
     resp
 }
 
@@ -2055,55 +2685,55 @@ fn self_account(
     config_dir: &Path,
 ) {
     if let Some(me) = &v.me {
-        theme::section(ui, p, "Mon compte");
+        theme::section(ui, p, tr("Mon compte"));
         // Le nom et « Se déconnecter » sur une seule ligne
         ui.horizontal(|ui| {
             theme::avatar(ui, p, &me.name, 32.0, None);
-            ui.label(RichText::new(&me.name).font(title_font(15.0))).on_hover_text(format!("Empreinte de votre clé : {}", me.fingerprint));
+            ui.label(RichText::new(&me.name).font(title_font(15.0))).on_hover_text(trf("Empreinte de votre clé : {}", &[&me.fingerprint]));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::ghost_button(ui, p, "Se déconnecter", p.danger).clicked() {
+                if theme::ghost_button(ui, p, tr("Se déconnecter"), p.danger).clicked() {
                     *logout = true;
                 }
             });
         });
-        egui::CollapsingHeader::new(RichText::new("Changer le mot de passe").color(p.muted)).show(ui, |ui| {
-            ui.add(theme::field(pwd_old, "Mot de passe actuel", p).password(true));
-            ui.add(theme::field(pwd_new, "Nouveau mot de passe (8 caractères min.)", p).password(true));
+        egui::CollapsingHeader::new(RichText::new(tr("Changer le mot de passe")).color(p.muted)).show(ui, |ui| {
+            ui.add(theme::field(pwd_old, tr("Mot de passe actuel"), p).password(true));
+            ui.add(theme::field(pwd_new, tr("Nouveau mot de passe (8 caractères min.)"), p).password(true));
             // Saisi deux fois : une faute de frappe rendrait le compte inaccessible
             // (le mot de passe ne peut pas être récupéré)
-            ui.add(theme::field(pwd_new2, "Confirmer le nouveau mot de passe", p).password(true));
+            ui.add(theme::field(pwd_new2, tr("Confirmer le nouveau mot de passe"), p).password(true));
             let same = pwd_new == pwd_new2;
             let ok = !pwd_old.is_empty() && pwd_new.chars().count() >= 8 && same;
-            if theme::primary_button(ui, p, "Changer le mot de passe", ok, None).clicked() && ok {
+            if theme::primary_button(ui, p, tr("Changer le mot de passe"), ok, None).clicked() && ok {
                 *pwd = true;
             }
             if !same && !pwd_new2.is_empty() {
-                ui.colored_label(p.danger, "Les mots de passe ne correspondent pas");
+                ui.colored_label(p.danger, tr("Les mots de passe ne correspondent pas"));
             }
         });
 
     }
 
     ui.add_space(10.0);
-    theme::section(ui, p, "Application");
+    theme::section(ui, p, tr("Application"));
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("Version {}", update::VERSION)).color(p.text));
+        ui.label(RichText::new(trf("Version {}", &[&update::VERSION])).color(p.text));
         if update::store_install() {
-            ui.label(RichText::new("· mises à jour par le Microsoft Store").small().color(p.muted));
+            ui.label(RichText::new(tr("· mises à jour par le Microsoft Store")).small().color(p.muted));
         }
         if let Some(u) = updates {
             let status = match u.get() {
-                update::State::Checking => "recherche…".to_string(),
-                update::State::UpToDate => "à jour".to_string(),
-                update::State::Available(r) => format!("version {} disponible", r.version),
-                update::State::Failed { release: None, error } => format!("vérification impossible : {error}"),
+                update::State::Checking => tr("recherche…").to_string(),
+                update::State::UpToDate => tr("à jour").to_string(),
+                update::State::Available(r) => trf("version {} disponible", &[&r.version]),
+                update::State::Failed { release: None, error } => trf("vérification impossible : {}", &[&i18n::text(&error)]),
                 _ => String::new(),
             };
             if !status.is_empty() {
                 ui.label(RichText::new(format!("· {status}")).small().color(p.muted));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::ghost_button(ui, p, "Rechercher une mise à jour", p.text).clicked() {
+                if theme::ghost_button(ui, p, tr("Rechercher une mise à jour"), p.text).clicked() {
                     u.check_in_background();
                 }
             });
@@ -2112,46 +2742,17 @@ fn self_account(
     // Rapports de plantage et journal d'erreurs (restent sur ce PC)
     let reports = tf_core::journal::dir(config_dir);
     if reports.exists() {
-        let r = ui.add(egui::Button::new(RichText::new("Ouvrir le dossier des rapports d'erreur").small().color(p.muted)).frame(false));
+        let r = ui.add(egui::Button::new(RichText::new(tr("Ouvrir le dossier des rapports d'erreur")).small().color(p.muted)).frame(false));
         if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             open_path(&reports);
         }
     }
 }
 
-/// Grande zone en pointillés : on y dépose des fichiers, ou on clique pour en choisir.
-fn drop_zone(ui: &mut egui::Ui, p: &Palette, hovering: bool, title: &str, sub: &str) -> egui::Response {
-    let h = (ui.available_height() * 0.3).clamp(140.0, 210.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let painter = ui.painter();
-    let lit = hovering || resp.hovered();
-    let color = if lit { p.accent } else { p.line_strong };
-    painter.rect_filled(rect, 16.0, if lit { with_alpha(p.accent, 14) } else { Color32::from_white_alpha(4) });
-    // Contour en tirets
-    let r = rect.shrink(1.0);
-    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-    for w in corners.windows(2) {
-        painter.extend(egui::Shape::dashed_line(&[w[0], w[1]], Stroke::new(1.0, color), 6.0, 5.0));
-    }
-    // Icône « envoyer » : flèche vers le haut sur un plateau, dans un halo
-    let c = rect.center() - vec2(0.0, 24.0);
-    painter.add(theme::glow(c, vec2(34.0, 34.0), with_alpha(p.accent, if lit { 70 } else { 40 })));
-    let s = Stroke::new(1.8, p.accent);
-    painter.line_segment([c + vec2(0.0, 8.0), c + vec2(0.0, -11.0)], s);
-    painter.line_segment([c + vec2(-6.5, -4.5), c + vec2(0.0, -11.0)], s);
-    painter.line_segment([c + vec2(6.5, -4.5), c + vec2(0.0, -11.0)], s);
-    painter.line_segment([c + vec2(-11.0, 4.0), c + vec2(-11.0, 11.0)], s);
-    painter.line_segment([c + vec2(-11.0, 11.0), c + vec2(11.0, 11.0)], s);
-    painter.line_segment([c + vec2(11.0, 11.0), c + vec2(11.0, 4.0)], s);
-    painter.text(rect.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, title, title_font(16.0), p.text);
-    painter.text(rect.center() + vec2(0.0, 36.0), Align2::CENTER_CENTER, sub, egui::FontId::proportional(13.0), p.muted);
-    resp
-}
-
 /// Pastille « destinataire » : avatar + nom + ▾, ou « choisir un ami ».
-fn recipient_chip(ui: &mut egui::Ui, p: &Palette, f: Option<&FriendView>) -> egui::Response {
-    let text = f.map_or("choisir un ami".to_string(), |f| f.name.clone());
+/// Destinataire choisi (et nombre d'autres : « bob +2 »).
+fn recipient_chip(ui: &mut egui::Ui, p: &Palette, f: Option<&FriendView>, more: usize) -> egui::Response {
+    let text = f.map_or(tr("choisir un ami").to_string(), |f| if more > 0 { format!("{} +{more}", f.name) } else { f.name.clone() });
     let color = if f.is_some() { p.text } else { p.accent };
     let galley = ui.painter().layout_no_wrap(text, title_font(20.0), color);
     let lead = if f.is_some() { 34.0 } else { 14.0 };
@@ -2168,7 +2769,7 @@ fn recipient_chip(ui: &mut egui::Ui, p: &Palette, f: Option<&FriendView>) -> egu
         painter.text(c, Align2::CENTER_CENTER, initial, title_font(13.0), p.text);
         let dot = c + vec2(10.0, 10.0);
         painter.circle_filled(dot, 5.0, p.bg);
-        theme::status_dot(painter, p, dot, f.online);
+        theme::status_dot(painter, p, dot, Dot::of(f.online, f.presence));
     }
     painter.galley(pos2(rect.left() + lead + 6.0, rect.center().y - galley.size().y / 2.0), galley, color);
     // Chevron ▾ dessiné
@@ -2177,6 +2778,14 @@ fn recipient_chip(ui: &mut egui::Ui, p: &Palette, f: Option<&FriendView>) -> egu
     painter.line_segment([ch + vec2(-4.5, -2.0), ch + vec2(0.0, 2.5)], s);
     painter.line_segment([ch + vec2(0.0, 2.5), ch + vec2(4.5, -2.0)], s);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Premier lien web (http ou https) du texte, sans la ponctuation qui le suit.
+fn web_link(text: &str) -> Option<&str> {
+    let t = text.split_whitespace().find(|w| w.starts_with("https://") || w.starts_with("http://"))?;
+    let t = t.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '»']);
+    let ok = t.len() > 10 && !t.chars().any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '`'));
+    ok.then_some(t)
 }
 
 /// Bouton carré à icône dessinée, avec une pastille de nombre éventuelle.
@@ -2196,7 +2805,7 @@ fn icon_button(ui: &mut egui::Ui, p: &Palette, active: bool, badge: usize, draw:
 
 /// Bouton « Amis » de la barre du haut (icône + texte + pastille des demandes).
 fn friends_button(ui: &mut egui::Ui, p: &Palette, active: bool, badge: usize) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap("Amis".into(), title_font(14.0), Color32::PLACEHOLDER);
+    let galley = ui.painter().layout_no_wrap(tr("Amis").into(), title_font(14.0), Color32::PLACEHOLDER);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 50.0, 38.0), Sense::click());
     let painter = ui.painter();
     let hovered = resp.hovered();
@@ -2209,7 +2818,7 @@ fn friends_button(ui: &mut egui::Ui, p: &Palette, active: bool, badge: usize) ->
     if badge > 0 {
         badge_dot(painter, p, rect.right_top() + vec2(-3.0, 3.0), badge);
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if badge > 0 { "Amis · nouvelles demandes" } else { "Amis" })
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr(if badge > 0 { "Amis · nouvelles demandes" } else { "Amis" }))
 }
 
 fn mix_text(p: &Palette) -> Color32 {
@@ -2326,16 +2935,33 @@ fn fmt_when(at: u64, now: u64, offset: i64, now_offset: i64) -> String {
     let today = (now as i64 + now_offset).div_euclid(86_400);
     let hm = format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60);
     match today - day {
-        0 => format!("aujourd'hui {hm}"),
-        1 => format!("hier {hm}"),
+        0 => trf("aujourd'hui {}", &[&hm]),
+        1 => trf("hier {}", &[&hm]),
         _ => {
             let (y, m, d) = civil(day);
             let (ty, _, _) = civil(today);
-            let month = MONTHS[(m - 1) as usize];
-            if y == ty {
-                format!("{d} {month} {hm}")
-            } else {
-                format!("{d} {month} {y} {hm}")
+            let same_year = y == ty;
+            match i18n::current() {
+                Lang::Zh if same_year => format!("{m}月{d}日 {hm}"),
+                Lang::Zh => format!("{y}年{m}月{d}日 {hm}"),
+                Lang::En => {
+                    const EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+                    let month = EN[(m - 1) as usize];
+                    if same_year {
+                        format!("{month} {d}, {hm}")
+                    } else {
+                        format!("{month} {d}, {y}, {hm}")
+                    }
+                }
+                lang => {
+                    const ES: [&str; 12] = ["ene.", "feb.", "mar.", "abr.", "may.", "jun.", "jul.", "ago.", "sept.", "oct.", "nov.", "dic."];
+                    let month = if lang == Lang::Es { ES[(m - 1) as usize] } else { MONTHS[(m - 1) as usize] };
+                    if same_year {
+                        format!("{d} {month} {hm}")
+                    } else {
+                        format!("{d} {month} {y} {hm}")
+                    }
+                }
             }
         }
     }
@@ -2343,7 +2969,9 @@ fn fmt_when(at: u64, now: u64, offset: i64, now_offset: i64) -> String {
 
 /// État d'un transfert en quelques mots.
 fn status_text(p: &Palette, t: &TransferView) -> (String, Color32) {
-    let s = |x: &str| x.to_string();
+    let s = |x: &str| tr(x).to_string();
+    // (Le texte du cœur est en français : relu tel quel, traduit à l'affichage)
+    let shown = || lower_first(&i18n::text(&t.text));
     match t.status {
         Status::Waiting => (s("en attente de son accord"), p.muted),
         Status::Incoming => (s("veut vous l'envoyer"), p.text),
@@ -2351,16 +2979,95 @@ fn status_text(p: &Palette, t: &TransferView) -> (String, Color32) {
         Status::Transferring => (String::new(), p.muted),
         Status::Interrupted => (s("coupé, reprise automatique"), p.warn),
         // Pause automatique (disque plein) : la raison et quoi faire
-        Status::Paused if t.paused_me && t.text.starts_with("Disque plein") => (lower_first(&t.text), p.danger),
+        Status::Paused if t.paused_me && t.text.starts_with("Disque plein") => (shown(), p.danger),
         Status::Paused if t.paused_me => (s("en pause"), p.warn),
-        Status::Paused => (format!("mis en pause par {}", t.peer), p.warn),
+        Status::Paused => (trf("mis en pause par {}", &[&t.peer]), p.warn),
         Status::Done => (s(if t.dir == Dir::In { "terminé, vérifié" } else { "reçu et vérifié" }), p.accent),
         Status::Declined => (s("refusé"), p.warn),
         Status::Cancelled => (s("annulé"), p.muted),
         // Le texte commence souvent déjà par « Échec » : pas de « échec : Échec : … »
-        Status::Failed if t.text.starts_with("Échec") => (lower_first(&t.text), p.danger),
-        Status::Failed => (if t.text.is_empty() { s("échec") } else { format!("échec : {}", t.text) }, p.danger),
+        Status::Failed if t.text.starts_with("Échec") => (shown(), p.danger),
+        Status::Failed => (if t.text.is_empty() { s("échec") } else { trf("échec : {}", &[&i18n::text(&t.text)]) }, p.danger),
     }
+}
+
+/// Langue de Windows (choix « Automatique »). `TF_LANGUE` (fr, en, es, zh) la remplace (essais, captures).
+fn system_lang() -> Lang {
+    static L: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
+    *L.get_or_init(|| {
+        match std::env::var("TF_LANGUE").unwrap_or_default().to_ascii_lowercase().as_str() {
+            "fr" => return Lang::Fr,
+            "en" => return Lang::En,
+            "es" => return Lang::Es,
+            "zh" => return Lang::Zh,
+            _ => {}
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY : simple lecture d'un réglage de Windows, sans argument.
+            let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+            Lang::from_primary_langid(id)
+        }
+        #[cfg(not(windows))]
+        {
+            Lang::Fr
+        }
+    })
+}
+
+/// Ligne du choix de statut : pastille, nom, explication, coche si c'est le statut actuel.
+/// Après 10 minutes sans clavier ni souris, « En ligne » devient « Absent » pour les
+/// amis ; dès le retour, « En ligne » revient.
+fn watch_idle(core: Core) {
+    const AWAY_AFTER: u64 = 10 * 60;
+    let mut idle = false;
+    loop {
+        std::thread::sleep(Duration::from_secs(15));
+        let Some(secs) = notify::idle_secs() else { continue };
+        let now = secs >= AWAY_AFTER;
+        if now != idle {
+            idle = now;
+            core.send(Cmd::SetIdle(idle));
+        }
+    }
+}
+
+fn presence_row(ui: &mut egui::Ui, p: &Palette, presence: Presence, current: bool) -> egui::Response {
+    let desc = match presence {
+        Presence::Online => "",
+        Presence::Away => "Pas devant l'écran",
+        Presence::Busy => "Aucune notification",
+        Presence::Invisible => "Vos amis vous voient hors ligne",
+    };
+    let h = if desc.is_empty() { 36.0 } else { 46.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    let painter = ui.painter();
+    if current {
+        painter.rect_filled(rect, 8.0, with_alpha(p.accent, 26));
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 8.0, Color32::from_white_alpha(10));
+    }
+    let c = pos2(rect.left() + 18.0, rect.center().y);
+    let dot = match presence {
+        Presence::Online => Dot::Online,
+        Presence::Away => Dot::Away,
+        Presence::Busy => Dot::Busy,
+        Presence::Invisible => Dot::Offline,
+    };
+    // Pastille un peu plus grande que sur les avatars
+    painter.circle_filled(c, 7.5, Color32::from_white_alpha(6));
+    theme::status_dot(painter, p, c, dot);
+    let x = rect.left() + 36.0;
+    if desc.is_empty() {
+        painter.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, tr(presence.label()), title_font(14.0), p.text);
+    } else {
+        painter.text(pos2(x, rect.center().y - 8.0), Align2::LEFT_CENTER, tr(presence.label()), title_font(14.0), p.text);
+        painter.text(pos2(x, rect.center().y + 10.0), Align2::LEFT_CENTER, tr(desc), egui::FontId::proportional(12.0), p.muted);
+    }
+    if current {
+        painter.text(pos2(rect.right() - 14.0, rect.center().y), Align2::CENTER_CENTER, "✔", egui::FontId::proportional(13.0), p.accent);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Première lettre en minuscule (texte placé après « · »).
@@ -2374,13 +3081,13 @@ fn lower_first(s: &str) -> String {
 
 fn conn_tag(ui: &mut egui::Ui, p: &Palette, c: &ConnState) {
     let (color, text) = match c {
-        ConnState::Connected => (p.accent, "Réseau prêt"),
-        ConnState::Connecting => (p.warn, "Connexion…"),
-        ConnState::Offline(_) => (p.danger, "Hors ligne"),
+        ConnState::Connected => (p.accent, tr("Réseau prêt")),
+        ConnState::Connecting => (p.warn, tr("Connexion…")),
+        ConnState::Offline(_) => (p.danger, tr("Hors ligne")),
     };
     let r = theme::tag(ui, p, text, color);
     if let ConnState::Offline(reason) = c {
-        r.on_hover_text(reason);
+        r.on_hover_text(i18n::text(reason).into_owned());
     }
 }
 
@@ -2406,9 +3113,10 @@ fn confirm_open(path: &Path, from: &str) -> bool {
         return true;
     }
     let answer = rfd::MessageDialog::new()
-        .set_title("Ouvrir un programme ?")
-        .set_description(format!(
-            "« {name} » est un programme ou un script envoyé par {from}.\n\nNe l'ouvrez que si vous l'attendiez et que vous avez confiance : un programme peut prendre le contrôle de votre PC."
+        .set_title(tr("Ouvrir un programme ?"))
+        .set_description(trf(
+            "« {} » est un programme ou un script envoyé par {}.\n\nNe l'ouvrez que si vous l'attendiez et que vous avez confiance : un programme peut prendre le contrôle de votre PC.",
+            &[&name, &from],
         ))
         .set_level(rfd::MessageLevel::Warning)
         .set_buttons(rfd::MessageButtons::YesNo)

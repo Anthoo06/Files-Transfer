@@ -6,6 +6,48 @@ use std::sync::Arc;
 
 /// Argument ajouté quand Windows lance l'application à l'ouverture de session.
 pub const STARTUP_ARG: &str = "--demarrage";
+/// Argument d'un bouton de notification : suivi de l'adresse `senddirect:…`.
+pub const ACTION_ARG: &str = "--action";
+/// Adresse ouverte par les boutons des notifications.
+pub const SCHEME: &str = "senddirect";
+
+/// Proposition d'envoi : boutons de la notification (adresses `senddirect:…`).
+pub struct OfferButtons {
+    pub accept: String,
+    pub decline: String,
+    /// Clic sur la notification elle-même
+    pub open: String,
+    pub accept_label: String,
+    pub decline_label: String,
+}
+
+/// Inscrit l'adresse `senddirect:` et le nom des notifications (version hors Store ;
+/// celle du Store les déclare dans son paquet).
+pub fn register_actions() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        win::register_actions()
+    }
+    #[cfg(not(windows))]
+    Ok(())
+}
+
+/// Argument du clic droit « Envoyer avec SendDirect » : suivi du fichier ou dossier.
+pub const SEND_ARG: &str = "--envoyer";
+
+/// Ajoute (ou retire) « Envoyer avec SendDirect » au clic droit des fichiers et des
+/// dossiers dans l'Explorateur (`label` : texte du menu, dans la langue choisie).
+pub fn set_context_menu(on: bool, label: &str) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        win::set_context_menu(on, label)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (on, label);
+        Ok(())
+    }
+}
 
 /// Icône de l'application (RVBA, `n`×`n`) : disque sombre cerclé de cyan,
 /// une flèche qui monte et une qui descend.
@@ -94,6 +136,28 @@ impl Notifier {
         0
     }
 
+    /// Notification Windows avec « Accepter » et « Refuser » (sinon la bulle habituelle).
+    pub fn show_offer(&self, title: &str, body: &str, buttons: OfferButtons) {
+        #[cfg(windows)]
+        {
+            let (t, b) = (title.to_string(), body.to_string());
+            let shared = self.shared.clone();
+            // Fil à part : WinRT y est initialisé sans toucher à celui de l'interface
+            let _ = std::thread::Builder::new().name("notification".into()).spawn(move || {
+                if let Err(e) = win::toast(&t, &b, &buttons) {
+                    eprintln!("notification moderne impossible : {e:?}");
+                    if let Some(s) = &shared {
+                        win::show(s, &t, &b);
+                    }
+                } else if let Some(s) = &shared {
+                    s.shown.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = (title, body, buttons);
+    }
+
     pub fn show(&self, title: &str, body: &str) {
         #[cfg(windows)]
         if let Some(s) = &self.shared {
@@ -137,6 +201,23 @@ pub fn keep_awake(on: bool) {
     }
     #[cfg(not(windows))]
     let _ = on;
+}
+
+/// Secondes depuis la dernière action au clavier ou à la souris (`None` : inconnu).
+pub fn idle_secs() -> Option<u64> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        // SAFETY : structure valide pendant l'appel.
+        if GetLastInputInfo(&mut info) == 0 {
+            return None;
+        }
+        Some(GetTickCount().wrapping_sub(info.dwTime) as u64 / 1000)
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 /// Une autre copie de l'application est déjà ouverte : sa fenêtre est remise au
@@ -267,7 +348,7 @@ mod win {
                 nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAY;
                 nid.hIcon = icon;
-                copy(&mut nid.szTip, "Transfert Fichier");
+                copy(&mut nid.szTip, "SendDirect");
                 let ok = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
                 s.added.store(ok, Ordering::SeqCst);
                 ok
@@ -314,7 +395,7 @@ mod win {
         focus_window(true);
     }
 
-    /// Fenêtre « Transfert Fichier » de ce programme (`own`) ou d'une autre copie déjà
+    /// Fenêtre « SendDirect » (ou « Transfert Fichier », versions d'avant) de ce programme (`own`) ou d'une autre copie déjà
     /// ouverte : remise au premier plan. `true` si elle a été trouvée.
     pub unsafe fn focus_window(own: bool) -> bool {
         static FOUND: AtomicBool = AtomicBool::new(false);
@@ -326,7 +407,7 @@ mod win {
             }
             let mut buf = [0u16; 64];
             let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            if String::from_utf16_lossy(&buf[..n.max(0) as usize]) != "Transfert Fichier" {
+            if !matches!(String::from_utf16_lossy(&buf[..n.max(0) as usize]).as_str(), "SendDirect" | "Transfert Fichier") {
                 return 1;
             }
             // Même titre qu'une fenêtre de l'Explorateur ouverte sur le dossier de réception
@@ -382,8 +463,102 @@ mod win {
         icon
     }
 
+    /// Nom des notifications de la version hors Store.
+    pub const AUMID: &str = "SendDirect.App";
+
+    pub fn register_actions() -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        let exe = exe.display();
+        let base = format!(r"Software\Classes\{}", super::SCHEME);
+        // SAFETY : clés ouvertes puis refermées dans reg_set.
+        unsafe {
+            reg_set(&base, None, "URL:SendDirect")?;
+            reg_set(&base, Some("URL Protocol"), "")?;
+            reg_set(&format!(r"{base}\shell\open\command"), None, &format!("\"{exe}\" {} \"%1\"", super::ACTION_ARG))?;
+            let id = format!(r"Software\Classes\AppUserModelId\{AUMID}");
+            reg_set(&id, Some("DisplayName"), "SendDirect")?;
+        }
+        Ok(())
+    }
+
+    /// Notification Windows moderne, boutons ouvrant des adresses `senddirect:`.
+    pub fn toast(title: &str, body: &str, b: &super::OfferButtons) -> windows::core::Result<()> {
+        use windows::core::HSTRING;
+        use windows::Data::Xml::Dom::XmlDocument;
+        use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+        // SAFETY : initialisation de WinRT pour ce fil (sans effet si déjà faite).
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+        }
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+        let xml = format!(
+            r#"<toast activationType="protocol" launch="{}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual><actions><action content="{}" activationType="protocol" arguments="{}"/><action content="{}" activationType="protocol" arguments="{}"/></actions></toast>"#,
+            esc(&b.open),
+            esc(title),
+            esc(body),
+            esc(&b.accept_label),
+            esc(&b.accept),
+            esc(&b.decline_label),
+            esc(&b.decline)
+        );
+        let doc = XmlDocument::new()?;
+        doc.LoadXml(&HSTRING::from(xml))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)?;
+        let notifier = if crate::update::store_install() {
+            ToastNotificationManager::CreateToastNotifier()?
+        } else {
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?
+        };
+        notifier.Show(&toast)
+    }
+
+    /// Clés du menu contextuel : fichiers (`*`) et dossiers.
+    const MENU_KEYS: [&str; 2] = [r"Software\Classes\*\shell\SendDirect", r"Software\Classes\Directory\shell\SendDirect"];
+
+    /// Écrit la valeur `name` (`None` : valeur par défaut) de la clé `path`, créée au besoin.
+    unsafe fn reg_set(path: &str, name: Option<&str>, value: &str) -> anyhow::Result<()> {
+        let key = wide(path);
+        let mut h: HKEY = std::ptr::null_mut();
+        let r = RegCreateKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, std::ptr::null(), 0, KEY_SET_VALUE, std::ptr::null(), &mut h, std::ptr::null_mut());
+        if r != ERROR_SUCCESS {
+            anyhow::bail!("registre inaccessible (erreur {r})");
+        }
+        let name = name.map(wide);
+        let v = wide(value);
+        let r = RegSetValueExW(h, name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32);
+        RegCloseKey(h);
+        if r != ERROR_SUCCESS {
+            anyhow::bail!("menu du clic droit non modifié (erreur {r})");
+        }
+        Ok(())
+    }
+
+    pub fn set_context_menu(on: bool, label: &str) -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        let exe = exe.display();
+        // SAFETY : clés ouvertes puis refermées ici, chaînes valides pendant les appels.
+        unsafe {
+            for k in MENU_KEYS {
+                if on {
+                    reg_set(k, None, label)?;
+                    reg_set(k, Some("Icon"), &format!("\"{exe}\",0"))?;
+                    reg_set(&format!(r"{k}\command"), None, &format!("\"{exe}\" {} \"%1\"", super::SEND_ARG))?;
+                } else {
+                    let key = wide(k);
+                    let r = RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr());
+                    if r != ERROR_SUCCESS && r != ERROR_FILE_NOT_FOUND {
+                        anyhow::bail!("menu du clic droit non retiré (erreur {r})");
+                    }
+                    let _ = RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_autostart(on: bool) -> anyhow::Result<()> {
         let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        // Nom de la valeur gardé : celle des versions d'avant est remplacée, pas doublée
         let name = wide("Transfert Fichier");
         let exe = std::env::current_exe()?;
         let value = wide(&format!("\"{}\" {}", exe.display(), super::STARTUP_ARG));
@@ -408,5 +583,27 @@ mod win {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icone_dessinee() {
+        for n in [16, 32, 256] {
+            let px = icon_rgba(n);
+            assert_eq!(px.len(), (n * n * 4) as usize);
+            assert_eq!(px[3], 0, "coin transparent ({n} px)");
+            let center = ((n / 2 * n + n / 2) * 4 + 3) as usize;
+            assert!(px[center] > 200, "centre opaque ({n} px)");
+        }
+    }
+
+    #[test]
+    fn adresses_des_boutons() {
+        assert_eq!(SCHEME, "senddirect");
+        assert!(SEND_ARG.starts_with("--") && ACTION_ARG.starts_with("--") && SEND_ARG != ACTION_ARG);
     }
 }

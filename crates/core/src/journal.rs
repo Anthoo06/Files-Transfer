@@ -58,7 +58,7 @@ pub fn crash_report(config: &Path, version: &str, what: &str) -> Option<PathBuf>
         k += 1;
     }
     let text = format!(
-        "Transfert Fichier {version}\nWindows {}\nDate (UTC) : {}\n\n{what}\n",
+        "SendDirect {version}\nWindows {}\nDate (UTC) : {}\n\n{what}\n",
         std::env::consts::ARCH,
         stamp().replace('_', " ")
     );
@@ -115,6 +115,59 @@ mod tests {
         log(&d, "erreur\nsur deux lignes");
         assert!(std::fs::read_to_string(dir(&d).join("journal.txt")).unwrap().contains("erreur | sur deux lignes"));
         assert_eq!(stamp().len(), 19);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn temp() -> PathBuf {
+        std::env::temp_dir().join(format!("tf-journal-{:x}", rand::random::<u64>()))
+    }
+
+    #[test]
+    fn horodatage() {
+        let s = stamp();
+        let b = s.as_bytes();
+        assert_eq!((b[4], b[7], b[10], b[13], b[16]), (b'-', b'-', b'_', b'-', b'-'), "{s}");
+        assert!(s.replace(['-', '_'], "").bytes().all(|c| c.is_ascii_digit()));
+        let year: i32 = s[..4].parse().unwrap();
+        assert!((2024..2200).contains(&year));
+    }
+
+    #[test]
+    fn deux_plantages_la_meme_seconde() {
+        let d = temp();
+        let a = crash_report(&d, "1.0", "a").unwrap();
+        let b = crash_report(&d, "1.0", "b").unwrap();
+        assert_ne!(a, b);
+        assert!(std::fs::read_to_string(&a).unwrap().contains("SendDirect 1.0"));
+        assert!(std::fs::read_to_string(&b).unwrap().ends_with("b\n"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rapports_limites() {
+        let d = temp();
+        std::fs::create_dir_all(dir(&d)).unwrap();
+        for i in 0..30 {
+            std::fs::write(dir(&d).join(format!("plantage-2000-01-01_00-00-{i:02}.txt")), b"x").unwrap();
+        }
+        std::fs::write(dir(&d).join("autre.txt"), b"x").unwrap();
+        crash_report(&d, "1.0", "dernier").unwrap();
+        let left: Vec<String> = std::fs::read_dir(dir(&d)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left.iter().filter(|n| n.starts_with("plantage-")).count(), MAX_REPORTS);
+        assert!(left.contains(&"autre.txt".to_string()), "les autres fichiers ne sont pas touchés");
+        assert!(!left.contains(&"plantage-2000-01-01_00-00-00.txt".to_string()), "les plus anciens partent");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn journal_tourne_a_un_mo() {
+        let d = temp();
+        std::fs::create_dir_all(dir(&d)).unwrap();
+        std::fs::write(dir(&d).join("journal.txt"), vec![b'x'; MAX_LOG as usize + 1]).unwrap();
+        log(&d, "nouvelle ligne");
+        assert!(std::fs::metadata(dir(&d).join("journal.ancien.txt")).unwrap().len() > MAX_LOG);
+        let now = std::fs::read_to_string(dir(&d).join("journal.txt")).unwrap();
+        assert!(now.contains("nouvelle ligne") && now.len() < 200);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -181,4 +181,130 @@ mod tests {
         assert_eq!(safety_number(&a, &b), safety_number(&b, &a));
         assert_eq!(fingerprint(&a).len(), 16);
     }
+    #[test]
+    fn base32_aller_retour() {
+        for len in 0usize..48 {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let s = base32_encode(&bytes);
+            assert_eq!(s.len(), (len * 8).div_ceil(5));
+            assert!(s.bytes().all(|b| ALPHABET.contains(&b)));
+            assert_eq!(base32_decode(&s).unwrap(), bytes, "longueur {len}");
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(base32_decode(&base32_encode(&all)).unwrap(), all);
+    }
+
+    #[test]
+    fn base32_saisie_tolerante() {
+        let s = base32_encode(b"SendDirect");
+        let messy = format!(" {}-{} ", s[..5].to_lowercase(), &s[5..]);
+        assert_eq!(base32_decode(&messy).unwrap(), b"SendDirect");
+        // Caractères ambigus absents de l'alphabet : refusés
+        for bad in ["0", "O", "1", "I", "AB0C"] {
+            assert!(base32_decode(bad).is_none(), "{bad}");
+        }
+        // Ponctuation ignorée
+        assert_eq!(base32_decode("Z!Z"), base32_decode("ZZ"));
+        assert_eq!(base32_decode("").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn codes_normalises_et_groupes() {
+        assert_eq!(normalize_code(" ab-cd ef_1 "), "ABCDEF1");
+        assert_eq!(normalize_code("é-à"), "");
+        assert_eq!(group("ABCDEFGH", 4, '-'), "ABCD-EFGH");
+        assert_eq!(group("ABCDEFGHI", 4, '-'), "ABCD-EFGH-I");
+        assert_eq!(group("ABC", 4, '-'), "ABC");
+        assert_eq!(group("", 4, '-'), "");
+        assert_eq!(group("12345", 1, ' '), "1 2 3 4 5");
+    }
+
+    #[test]
+    fn hasard() {
+        let c = random_code(40);
+        assert_eq!(c.len(), 40);
+        assert!(c.bytes().all(|b| ALPHABET.contains(&b)));
+        assert_eq!(random_code(0), "");
+        assert_ne!(random_bytes::<16>(), random_bytes::<16>());
+        assert_ne!(random_code(20), random_code(20));
+    }
+
+    #[test]
+    fn cle_de_32_octets() {
+        assert_eq!(to32(&[3; 32]).unwrap(), [3; 32]);
+        assert!(to32(&[3; 31]).is_err());
+        assert!(to32(&[3; 33]).is_err());
+        assert!(to32(&[]).is_err());
+    }
+
+    #[test]
+    fn empreintes() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(fingerprint(&a), fingerprint(&a));
+        assert_ne!(fingerprint(&a), fingerprint(&b));
+        assert!(fingerprint(&a).bytes().all(|c| ALPHABET.contains(&c)));
+        // Un seul bit change tout
+        let mut a2 = a;
+        a2[31] ^= 1;
+        assert_ne!(fingerprint(&a), fingerprint(&a2));
+    }
+
+    #[test]
+    fn numero_de_securite_lisible() {
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let n = safety_number(&a, &b);
+        let groups: Vec<&str> = n.split(' ').collect();
+        assert_eq!(groups.len(), 6);
+        assert!(groups.iter().all(|g| g.len() == 5 && g.bytes().all(|d| d.is_ascii_digit())));
+        assert_ne!(safety_number(&a, &b), safety_number(&a, &c));
+        assert_eq!(safety_number(&c, &c), safety_number(&c, &c));
+    }
+
+    #[test]
+    fn comparaison_constante() {
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(ct_eq(b"", b""));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"ab"));
+        assert!(!ct_eq(b"", b"a"));
+    }
+
+    #[test]
+    fn hachage_a_cle() {
+        let (k1, k2) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(keyed_hash(&k1, &[b"ab"]), keyed_hash(&k1, &[b"a", b"b"]));
+        assert_ne!(keyed_hash(&k1, &[b"ab"]), keyed_hash(&k2, &[b"ab"]));
+        assert_ne!(keyed_hash(&k1, &[b"ab"]), keyed_hash(&k1, &[b"ac"]));
+        assert_ne!(keyed_hash(&k1, &[]), [0u8; 32]);
+    }
+
+    #[test]
+    fn mot_de_passe_derive() {
+        let salt = [4u8; 16];
+        let (a1, e1) = derive_password("secret", &salt).unwrap();
+        let (a2, e2) = derive_password("secret", &salt).unwrap();
+        assert_eq!((a1, e1), (a2, e2), "même mot de passe, même sel : mêmes clés");
+        let (_, e3) = derive_password("secret", &[5u8; 16]).unwrap();
+        assert_ne!(e1, e3, "le sel change les clés");
+        let (_, e4) = derive_password("Secret", &salt).unwrap();
+        assert_ne!(e1, e4, "la casse compte");
+        assert!(derive_password("", &salt).is_ok());
+    }
+
+    #[test]
+    fn identite_scellee_robuste() {
+        let key = [8u8; 32];
+        let b1 = seal_identity(&key, "Alice", &[7; 32]).unwrap();
+        let b2 = seal_identity(&key, "Alice", &[7; 32]).unwrap();
+        assert_ne!(b1, b2, "nonce différent à chaque fois");
+        assert_eq!(open_identity(&key, "ALICE", &b2).unwrap(), [7; 32]);
+        // Un octet modifié, ou tronqué : refusé
+        let mut bad = b1.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(open_identity(&key, "alice", &bad).is_err());
+        assert!(open_identity(&key, "alice", &b1[..20]).is_err());
+        assert!(open_identity(&key, "alice", &b1[..30]).is_err());
+        assert!(open_identity(&key, "alice", &[]).is_err());
+    }
 }

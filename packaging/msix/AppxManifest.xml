@@ -41,8 +41,14 @@
         <!-- Lancement à l'ouverture de session : désactivé par défaut, activable dans
              Paramètres › Applications › Démarrage (la clé Run ne marche pas dans un paquet) -->
         <uap5:Extension Category="windows.startupTask">
-          <uap5:StartupTask TaskId="TransfertFichierDemarrage" Enabled="false" DisplayName="Transfert Fichier" />
+          <uap5:StartupTask TaskId="TransfertFichierDemarrage" Enabled="false" DisplayName="SendDirect" />
         </uap5:Extension>
+        <!-- Adresse senddirect: : boutons « Accepter » et « Refuser » des notifications -->
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="senddirect" Parameters="--action &quot;%1&quot;">
+            <uap:DisplayName>SendDirect</uap:DisplayName>
+          </uap:Protocol>
+        </uap:Extension>
       </Extensions>
     </Application>
   </Applications>

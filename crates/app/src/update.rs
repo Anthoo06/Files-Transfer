@@ -371,4 +371,62 @@ mod tests {
         bad["assets"][1]["browser_download_url"] = "http://evil.example/x.exe".into();
         assert!(parse_release(&bad).is_err(), "seuls les liens GitHub en https sont acceptés");
     }
+
+    #[test]
+    fn versions_mal_ecrites() {
+        assert!(!newer("", "1.0"));
+        assert!(!newer("1.0", ""));
+        assert!(!newer("a.b", "1.0"));
+        assert!(newer(" 1 . 2 ", "1.1"), "espaces tolérés");
+        assert!(newer("1.0.0.1", "1.0.0"));
+        assert!(!newer("1.0.0", "1.0.0.1"));
+    }
+
+    fn release(tag: &str) -> serde_json::Value {
+        serde_json::json!({
+            "tag_name": tag,
+            "html_url": "https://github.com/Anthoo06/Files-Transfer/releases/tag/x",
+            "body": "x".repeat(2000),
+            "assets": [
+                {"name": "autre.exe", "browser_download_url": "https://github.com/x/autre.exe", "size": 1},
+                {"name": "Transfert-Fichier.EXE", "browser_download_url": "https://github.com/x/t.exe", "size": 9}
+            ]
+        })
+    }
+
+    #[test]
+    fn reponses_github_variees() {
+        let r = parse_release(&release("V99.1")).unwrap().unwrap();
+        assert_eq!(r.version, "99.1");
+        assert_eq!(r.size(), 9, "l'exécutable de l'application, pas un autre");
+        assert_eq!(r.notes.chars().count(), 600, "notes coupées");
+        assert_eq!(r.sha256, None);
+
+        let mut v = release("v99.0.0");
+        v["draft"] = true.into();
+        assert!(parse_release(&v).unwrap().is_none(), "brouillon ignoré");
+        let mut v = release("v99.0.0");
+        v["prerelease"] = true.into();
+        assert!(parse_release(&v).unwrap().is_none(), "préversion ignorée");
+        let mut v = release("v99.0.0");
+        v["html_url"] = "https://evil.example/".into();
+        assert_eq!(parse_release(&v).unwrap().unwrap().page, "https://github.com/", "page hors GitHub remplacée");
+
+        assert!(parse_release(&serde_json::json!({})).is_err(), "sans numéro de version");
+        let mut v = release("v99.0.0");
+        v["assets"] = serde_json::json!([]);
+        assert!(parse_release(&v).is_err(), "sans exécutable");
+        v["assets"] = serde_json::json!([{"name": "notes.txt", "browser_download_url": "https://github.com/x/n.txt"}]);
+        assert!(parse_release(&v).is_err());
+        v["assets"] = serde_json::json!([{"name": "a.exe"}]);
+        assert!(parse_release(&v).is_err(), "sans lien");
+        let mut v = release("v99.0.0");
+        v.as_object_mut().unwrap().remove("assets");
+        assert!(parse_release(&v).is_err());
+    }
+
+    #[test]
+    fn ancienne_version_a_cote() {
+        assert_eq!(old_path(Path::new(r"C:\Apps\transfert-fichier.exe")), PathBuf::from(r"C:\Apps\transfert-fichier.ancienne.exe"));
+    }
 }

@@ -72,7 +72,7 @@ impl FriendLink {
         let start = link
             .to_ascii_lowercase()
             .find(PREFIX)
-            .ok_or_else(|| anyhow!("ce n'est pas un lien d'ami Transfert Fichier (il commence par {PREFIX})"))?;
+            .ok_or_else(|| anyhow!("ce n'est pas un lien d'ami SendDirect (il commence par {PREFIX})"))?;
         let body: String = link[start + PREFIX.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
         let raw = crate::crypto::base32_decode(&body).ok_or_else(|| anyhow!("lien d'ami abîmé"))?;
         if raw.len() < 1 + 24 + 16 || raw[0] != VERSION {
@@ -117,5 +117,58 @@ mod tests {
         assert!(FriendLink::decode(&chars.into_iter().collect::<String>()).is_err());
         assert!(FriendLink::decode("tf://ami/ABCD").is_err());
         assert!(FriendLink::decode("https://exemple.fr").is_err());
+    }
+
+    fn sample() -> FriendLink {
+        FriendLink { id: [1; 32], name: "Bob".into(), token: [2; 16], addr: PeerAddr::default() }
+    }
+
+    #[test]
+    fn adresse_valide() {
+        assert!(PeerAddr::default().is_valid());
+        let ip: SocketAddr = "192.0.2.1:1".parse().unwrap();
+        assert!(PeerAddr { relay: None, ips: vec![ip; 16] }.is_valid());
+        assert!(!PeerAddr { relay: None, ips: vec![ip; 17] }.is_valid());
+        assert!(PeerAddr { relay: Some("x".repeat(256)), ips: vec![] }.is_valid());
+        assert!(!PeerAddr { relay: Some("x".repeat(257)), ips: vec![] }.is_valid());
+    }
+
+    #[test]
+    fn deux_liens_differents_pour_la_meme_invitation() {
+        let l = sample();
+        let (a, b) = (l.encode().unwrap(), l.encode().unwrap());
+        assert_ne!(a, b);
+        assert_eq!(FriendLink::decode(&a).unwrap(), l);
+        assert_eq!(FriendLink::decode(&b).unwrap(), l);
+        assert_eq!(FriendLink::decode(&a.to_uppercase()).unwrap(), l);
+    }
+
+    #[test]
+    fn liens_refuses() {
+        let err = FriendLink::decode("bonjour").unwrap_err().to_string();
+        assert!(err.contains(PREFIX), "{err}");
+        assert!(FriendLink::decode("").is_err());
+        assert!(FriendLink::decode(PREFIX).is_err());
+        assert!(FriendLink::decode(&format!("{PREFIX}00000")).is_err());
+        // Mauvaise version
+        let s = sample().encode().unwrap();
+        let mut raw = crate::crypto::base32_decode(&s[PREFIX.len()..]).unwrap();
+        raw[0] = VERSION - 1;
+        assert!(FriendLink::decode(&format!("{PREFIX}{}", crate::crypto::base32_encode(&raw))).is_err());
+        // Tronqué
+        assert!(FriendLink::decode(&s[..s.len() - 10]).is_err());
+    }
+
+    #[test]
+    fn contenu_invalide_refuse() {
+        for name in ["", &"n".repeat(65)] {
+            let l = FriendLink { name: name.to_string(), ..sample() };
+            assert!(FriendLink::decode(&l.encode().unwrap()).is_err(), "nom {:?}", name.len());
+        }
+        let l = FriendLink { name: "n".repeat(64), ..sample() };
+        assert!(FriendLink::decode(&l.encode().unwrap()).is_ok());
+        let ip: SocketAddr = "192.0.2.1:1".parse().unwrap();
+        let l = FriendLink { addr: PeerAddr { relay: None, ips: vec![ip; 17] }, ..sample() };
+        assert!(FriendLink::decode(&l.encode().unwrap()).is_err());
     }
 }
