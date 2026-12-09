@@ -58,7 +58,7 @@ try {
     # Index des logos (tailles et échelles) : sans lui, Windows n'utilise que les noms exacts
     $makepri = & $outil 'makepri.exe'
     $config = Join-Path ([IO.Path]::GetTempPath()) ("priconfig-" + [guid]::NewGuid() + ".xml")
-    & $makepri createconfig /cf $config /dq fr-FR /o | Out-Host
+    & $makepri createconfig /cf $config /dq en-US_fr-FR_es-ES_zh-CN /o | Out-Host
     & $makepri new /pr $dossier /cf $config /mn (Join-Path $dossier 'AppxManifest.xml') /of (Join-Path $dossier 'resources.pri') /o | Out-Host
     Remove-Item $config -ErrorAction SilentlyContinue
     if ($LASTEXITCODE -ne 0) { throw "makepri a échoué ($LASTEXITCODE)" }

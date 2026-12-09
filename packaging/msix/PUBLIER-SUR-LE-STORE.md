@@ -33,9 +33,10 @@ Ce ne sont pas des secrets : le fichier peut être envoyé sur GitHub.
 
 ## 4. Obtenir le paquet (à chaque version)
 
-Pousser l'étiquette de version comme d'habitude (`v1.2.3`). GitHub crée alors,
-en plus de l'exe, le paquet **transfert-fichier-v1.2.3.msix** : page de la
-compilation dans l'onglet **Actions**, section **Artifacts › microsoft-store**.
+Monter la version dans `Cargo.toml`, puis pousser sur `main`. GitHub crée alors le
+paquet **transfert-fichier-store.msix** : page de la compilation dans l'onglet
+**Actions**, section **Artifacts › microsoft-store**. (Plus aucune version n'est
+publiée sur GitHub : le Store met l'application à jour.)
 
 (Sur un PC avec le SDK Windows :
 `.\packaging\msix\creer-msix.ps1 -Exe target\release\transfert-fichier.exe -Sortie transfert-fichier.msix`.)
@@ -46,7 +47,8 @@ Partner Center › l'application › **Démarrer la soumission** :
 
 - **Tarification et disponibilité** : gratuit, marchés au choix.
 - **Propriétés** : catégorie *Productivité* ; politique de confidentialité :
-  `https://github.com/Anthoo06/Files-Transfer/blob/main/CONFIDENTIALITE.md`.
+  `https://github.com/Anthoo06/Files-Transfer/blob/main/PRIVACY.md` (anglais ;
+  version française : `CONFIDENTIALITE.md`).
 - **Classification par âge** : questionnaire (l'application permet d'échanger
   des fichiers entre utilisateurs : répondre oui à la question sur le partage
   de contenus).

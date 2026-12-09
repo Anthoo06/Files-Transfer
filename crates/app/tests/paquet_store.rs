@@ -47,3 +47,39 @@ fn valeurs_a_remplir() {
     }
     assert!(MANIFEST.contains(r#"Executable="transfert-fichier.exe""#), "nom de l'exécutable publié");
 }
+
+/// Langues de la fiche du Store : celles de l'appli, l'anglais en premier (langue par défaut).
+#[test]
+fn langues_du_paquet() {
+    const SCRIPT: &str = include_str!("../../../packaging/msix/creer-msix.ps1");
+    let langs: Vec<&str> = MANIFEST.split("<Resource Language=\"").skip(1).filter_map(|s| s.split('"').next()).collect();
+    assert_eq!(langs, ["en-US", "fr-FR", "es-ES", "zh-CN"]);
+    // Les ressources du paquet sont créées pour les mêmes langues
+    assert!(SCRIPT.contains(&format!("/dq {} ", langs.join("_"))), "makepri doit recevoir les langues du manifeste");
+    // Une langue par langue de l'interface
+    assert_eq!(langs.len(), tf_core::Lang::ALL.len());
+}
+
+/// GitHub ne fait plus que fabriquer le paquet du Store : aucune version publiée.
+#[test]
+fn github_fabrique_seulement_le_paquet() {
+    const WORKFLOW: &str = include_str!("../../../.github/workflows/publier.yml");
+    assert!(!WORKFLOW.contains("action-gh-release"), "plus de publication de version sur GitHub");
+    assert!(!WORKFLOW.contains("tags:"), "les étiquettes ne déclenchent plus rien");
+    assert!(WORKFLOW.contains("contents: read"), "droits en lecture seule");
+    assert!(WORKFLOW.contains("creer-msix.ps1") && WORKFLOW.contains("upload-artifact"), "paquet fabriqué et mis à disposition");
+    assert!(WORKFLOW.contains("cargo test"), "tests avant le paquet");
+}
+
+/// La politique de confidentialité (lien donné au Store) existe en anglais et en français.
+#[test]
+fn politique_de_confidentialite() {
+    const EN: &str = include_str!("../../../PRIVACY.md");
+    const FR: &str = include_str!("../../../CONFIDENTIALITE.md");
+    for doc in [EN, FR] {
+        assert!(doc.lines().next().unwrap_or("").contains("SendDirect"), "titre au nom de l'appli");
+        assert!(!doc.contains("Transfert Fichier"), "ancien nom");
+        assert!(doc.contains("github.com/Anthoo06/Files-Transfer/issues"), "contact");
+    }
+    assert!(EN.contains("(CONFIDENTIALITE.md)") && FR.contains("(PRIVACY.md)"), "liens entre les deux versions");
+}
