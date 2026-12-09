@@ -414,6 +414,21 @@ pub struct SavedOut {
     pub paused: bool,
 }
 
+/// Message pour un ami hors ligne : il part à son retour, même après un redémarrage.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SavedLetter {
+    pub to: String,
+    pub letter: crate::net::Letter,
+}
+
+/// Liste dont les éléments illisibles sont ignorés un par un.
+fn lenient_list<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Array(items) => items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(),
+        _ => Vec::new(),
+    })
+}
+
 /// Réception acceptée pas encore terminée : reprise au bon endroit.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SavedIn {
@@ -481,6 +496,10 @@ pub struct State {
     pub blocked_at: std::collections::HashMap<String, u64>,
     pub outs: Vec<SavedOut>,
     pub ins: Vec<SavedIn>,
+    /// Messages en attente d'un ami hors ligne
+    /// (Un message illisible est ignoré seul, sans faire perdre le reste de l'état)
+    #[serde(deserialize_with = "lenient_list")]
+    pub outbox: Vec<SavedLetter>,
     /// Dernier port réseau utilisé (réutilisé au démarrage suivant)
     pub port: u16,
 }
@@ -663,6 +682,35 @@ mod tests {
         clear_session(&d);
         assert!(!d.join("session.dat").exists());
         clear_session(&d);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn messages_en_attente_enregistres() {
+        let d = temp("outbox");
+        let letter = crate::net::Letter { title: "Billets".into(), body: "Ligne 1\nLigne 2 — é".into(), items: vec![7, 9] };
+        let st = State { outbox: vec![SavedLetter { to: "ab".repeat(32), letter: letter.clone() }, SavedLetter { to: "cd".repeat(32), letter: Default::default() }], ..Default::default() };
+        st.save(&d).unwrap();
+        let back = State::load(&d);
+        assert_eq!(back.outbox, st.outbox);
+        assert_eq!(back.outbox[0].letter, letter);
+        // Ancien fichier sans file d'attente : vide, le reste est lu
+        std::fs::write(d.join("etat.json"), r#"{"port": 4242}"#).unwrap();
+        let old = State::load(&d);
+        assert!(old.outbox.is_empty());
+        assert_eq!(old.port, 4242);
+        // Message abîmé : lui seul est ignoré, les amis et le reste sont gardés
+        let good = serde_json::to_value(&st.outbox[0]).unwrap();
+        let raw = serde_json::json!({"port": 1, "friends": [], "outbox": [{"to": 3}, good, "x", {"to": "ab", "letter": {"t": 5}}]});
+        std::fs::write(d.join("etat.json"), raw.to_string()).unwrap();
+        let st2 = State::load(&d);
+        assert_eq!(st2.port, 1);
+        assert_eq!(st2.outbox, vec![st.outbox[0].clone()]);
+        assert!(!d.join("etat.json").with_extension("json.abime").exists());
+        // Pas une liste du tout : vide
+        std::fs::write(d.join("etat.json"), r#"{"port": 2, "outbox": {"a": 1}}"#).unwrap();
+        let st3 = State::load(&d);
+        assert_eq!((st3.port, st3.outbox.len()), (2, 0));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -194,12 +194,12 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     // Fichiers : un petit déjà reçu par bob, un gros en cours, un entrant à accepter
     let files = root.join("fichiers");
     std::fs::create_dir_all(&files).unwrap();
-    let small = files.join("Photos Lisbonne.zip");
+    let small = files.join(en("Photos Lisbonne.zip", "Lisbon photos.zip"));
     std::fs::write(&small, vec![7u8; 18 * 1024 * 1024]).unwrap();
-    let big = files.join("Montage vacances 4K.mp4");
+    let big = files.join(en("Montage vacances 4K.mp4", "Holiday edit 4K.mp4"));
     std::fs::File::create(&big).unwrap().set_len(6 * 1024 * 1024 * 1024).unwrap();
     // Nom très long : il est coupé à l'écran, les boutons restent visibles
-    let doc = files.join("Devis cuisine - version finale corrigée après la visite, avec les options plan de travail et électroménager.pdf");
+    let doc = files.join(en("Devis cuisine - version finale corrigée après la visite, avec les options plan de travail et électroménager.pdf", "Kitchen quote - final version revised after the visit, with worktop and appliance options.pdf"));
     std::fs::write(&doc, vec![1u8; 2_400_000]).unwrap();
 
     let accept_next = |n: usize| {
@@ -234,13 +234,13 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     std::fs::write(&p2, vec![4u8; 2_900_000]).unwrap();
     bob.send(Cmd::SendMessage {
         to: "alice".into(),
-        title: "Photos de Lisbonne".into(),
-        body: "Les deux meilleures du dernier soir. Le reste de l'album : https://photos.exemple.fr/lisbonne-2026".into(),
+        title: en("Photos de Lisbonne", "Lisbon photos").into(),
+        body: en("Les deux meilleures du dernier soir. Le reste de l'album : https://photos.exemple.fr/lisbonne-2026", "The two best ones from the last evening. The rest of the album: https://photos.example.com/lisbon-2026").into(),
         paths: vec![p1.clone(), p2.clone()],
     });
     wait(&alice, "message reçu", |m| m.texts.iter().any(|t| t.items.len() == 2 && t.items.iter().all(|i| m.transfers.iter().any(|x| x.id == *i))));
     set(&|s| s.select = Some("bob+dina".into()));
-    set(&|s| s.text = Some(Some(("Rendez-vous samedi".into(), "10 h devant la gare, j'ai mis le plan et les billets.".into(), vec![p1.clone(), files.join("Photos Lisbonne.zip")]))));
+    set(&|s| s.text = Some(Some((en("Rendez-vous samedi", "See you Saturday").into(), en("10 h devant la gare, j'ai mis le plan et les billets.", "10 am at the station, I attached the map and the tickets.").into(), vec![p1.clone(), files.join(en("Photos Lisbonne.zip", "Lisbon photos.zip"))]))));
     std::thread::sleep(Duration::from_millis(800));
     shot("message-a-ecrire.png");
     set(&|s| s.text = Some(None));
@@ -265,7 +265,7 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     let base = alice.model.lock().unwrap().settings.clone();
     let mut st = base.clone();
     st.theme = Theme::Aurore;
-    st.look.saved = vec![HaloTheme { name: "Soirée".into(), halos: halos.clone() }];
+    st.look.saved = vec![HaloTheme { name: en("Soirée", "Evening").into(), halos: halos.clone() }];
     set(&|s| s.appearance = Some(st.clone()));
     std::thread::sleep(Duration::from_millis(700));
     shot("apparence-1-halos.png");
@@ -359,5 +359,14 @@ fn run_script(alice: Core, root: &Path, out: &Path, script: Arc<Mutex<Script>>) 
     // Les autres partent : plus rien en cours, la fenêtre se ferme
     for c in [&bob, &chloe] {
         c.send(Cmd::Shutdown);
+    }
+}
+
+/// Contenu de la démo dans la langue des captures (TF_LANGUE=en : anglais).
+fn en(fr: &'static str, english: &'static str) -> &'static str {
+    if std::env::var("TF_LANGUE").is_ok_and(|l| l == "en") {
+        english
+    } else {
+        fr
     }
 }

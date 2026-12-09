@@ -671,7 +671,7 @@ impl App {
     pub fn demo_editor(&mut self, halos: Vec<Halo>) {
         self.settings_open = true;
         self.settings_tab = 1;
-        self.editor = Some(HaloEditor { selected: (!halos.is_empty()).then_some(0), halos, dragging: None, name: "Mon thème".into(), editing: None });
+        self.editor = Some(HaloEditor { selected: (!halos.is_empty()).then_some(0), halos, dragging: None, name: tr("Mon thème").into(), editing: None });
     }
 
     /// Sélectionne un ami (utilisé par la démo).

@@ -147,3 +147,87 @@ fn simples_fichiers_sans_message() {
     shutdown(&[&a, &b]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Message écrit à un ami hors ligne, puis l'appli est fermée : il part quand même à son retour.
+#[test]
+fn message_hors_ligne_garde_apres_redemarrage() {
+    let root = temp_dir("textes-redemarrage");
+    let (a, b) = (client(&root, "alice"), client(&root, "bob"));
+    register(&a, "alice");
+    register(&b, "bob");
+    befriend(&a, "alice", &b, "bob");
+    shutdown(&[&b]);
+    wait(&a, "bob parti", 15, |m| m.friends.iter().any(|f| f.name == "bob" && !f.online));
+
+    let f = root.join("billets.pdf");
+    std::fs::write(&f, vec![9u8; 3000]).unwrap();
+    a.send(send("bob", "Billets", "Les voici", vec![f]));
+    a.send(send("bob", "", "Et à samedi !", vec![]));
+    wait(&a, "messages en attente", 5, |m| m.texts.len() == 2);
+    // Enregistrés sur le disque avant même la fermeture
+    let etat = std::fs::read_to_string(config_dir(&root, "alice").join("etat.json")).unwrap();
+    assert!(etat.contains("Billets") && etat.contains("samedi"), "{etat}");
+    shutdown(&[&a]);
+
+    // Alice relance l'appli, puis Bob revient : les deux messages arrivent, dans l'ordre
+    let a = client(&root, "alice");
+    login(&a, "alice");
+    let b = client(&root, "bob");
+    login(&b, "bob");
+    wait(&b, "messages après redémarrage", 40, |m| {
+        m.texts.iter().any(|t| t.title == "Billets" && t.text == "Les voici" && t.items.len() == 1 && m.transfers.iter().any(|x| x.id == t.items[0]))
+            && m.texts.iter().any(|t| t.text == "Et à samedi !")
+    });
+    // Partis : plus rien en attente sur le disque
+    wait(&a, "file vidée", 10, |_| {
+        let etat = std::fs::read_to_string(config_dir(&root, "alice").join("etat.json")).unwrap_or_default();
+        !etat.contains("Les voici")
+    });
+    shutdown(&[&a, &b]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Ami retiré pendant qu'un message l'attend : le message est oublié.
+#[test]
+fn message_en_attente_oublie_si_ami_retire() {
+    let root = temp_dir("textes-retire");
+    let (a, b) = (client(&root, "alice"), client(&root, "bob"));
+    register(&a, "alice");
+    register(&b, "bob");
+    befriend(&a, "alice", &b, "bob");
+    shutdown(&[&b]);
+    wait(&a, "bob parti", 15, |m| m.friends.iter().any(|f| f.name == "bob" && !f.online));
+    a.send(send("bob", "Secret", "Rien que pour toi", vec![]));
+    wait(&a, "message en attente", 5, |m| m.texts.len() == 1);
+    a.send(Cmd::RemoveFriend("bob".into()));
+    wait(&a, "bob retiré", 5, |m| m.friends.is_empty());
+    let etat = std::fs::read_to_string(config_dir(&root, "alice").join("etat.json")).unwrap();
+    assert!(!etat.contains("Rien que pour toi"), "{etat}");
+    shutdown(&[&a]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Déconnexion : les messages en attente restent ceux du compte, pas du suivant.
+#[test]
+fn message_en_attente_et_deconnexion() {
+    let root = temp_dir("textes-deconnexion");
+    let (a, b) = (client(&root, "alice"), client(&root, "bob"));
+    register(&a, "alice");
+    register(&b, "bob");
+    befriend(&a, "alice", &b, "bob");
+    shutdown(&[&b]);
+    wait(&a, "bob parti", 15, |m| m.friends.iter().any(|f| f.name == "bob" && !f.online));
+    a.send(send("bob", "Plus tard", "", vec![]));
+    wait(&a, "message en attente", 5, |m| m.texts.len() == 1);
+    a.send(Cmd::Logout);
+    wait(&a, "déconnectée", 5, |m| m.me.is_none());
+    // Toujours enregistré pour alice, qui le retrouvera à sa prochaine connexion
+    let etat = std::fs::read_to_string(config_dir(&root, "alice").join("etat.json")).unwrap();
+    assert!(etat.contains("Plus tard"), "{etat}");
+    login(&a, "alice");
+    let b = client(&root, "bob");
+    login(&b, "bob");
+    wait(&b, "message reçu après reconnexion", 40, |m| m.texts.iter().any(|t| t.title == "Plus tard"));
+    shutdown(&[&a, &b]);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -35,7 +35,7 @@ use files::{RecvEnd, SendEnd};
 use net::{id_hex, parse_id, Msg};
 pub use i18n::Lang;
 pub use store::{Halo, HaloTheme, HistoryEntry, Look, LookMode, Presence, Settings, Theme};
-use store::{Account, Friend, Invite, RequestIn, RequestOut, SavedIn, SavedOut, SavedSession, State};
+use store::{Account, Friend, Invite, RequestIn, RequestOut, SavedIn, SavedLetter, SavedOut, SavedSession, State};
 
 /// Durée de « Rester connecté ».
 pub const SESSION_DAYS: u64 = 30;
@@ -682,6 +682,10 @@ impl Actor {
                 })
             })
             .collect();
+        let mut outbox: Vec<SavedLetter> =
+            self.outbox.iter().flat_map(|(p, ls)| ls.iter().map(move |l| SavedLetter { to: id_hex(p), letter: l.clone() })).collect();
+        outbox.sort_by(|a, b| a.to.cmp(&b.to));
+        self.state.outbox = outbox;
         if self.me.is_some() {
             if let Err(e) = self.state.save(&self.dir) {
                 self.notice(format!("Impossible d'enregistrer : {e}"), true);
@@ -1166,6 +1170,13 @@ impl Actor {
     }
 
     fn load_transfers(&mut self) {
+        for s in std::mem::take(&mut self.state.outbox) {
+            let Ok(to) = parse_id(&s.to) else { continue };
+            let letter = s.letter.cleaned();
+            if self.is_friend(&to) && !letter.is_empty() {
+                self.outbox.entry(to).or_default().push(letter);
+            }
+        }
         let mut keep = HashSet::new();
         for o in std::mem::take(&mut self.state.outs) {
             let Ok(to) = parse_id(&o.to) else { continue };
@@ -1287,6 +1298,9 @@ impl Actor {
         self.state = State::default();
         self.outs.clear();
         self.ins.clear();
+        self.outbox.clear();
+        self.letter_in.clear();
+        self.letter_items.clear();
         self.dialing.clear();
         self.retry.clear();
         self.warned.clear();
@@ -1475,6 +1489,7 @@ impl Actor {
                 let letter = net::Letter { items, ..letter };
                 if !self.send_letter(&peer, &letter) {
                     self.outbox.entry(peer).or_default().push(letter.clone());
+                    self.save_state();
                     self.notice(format!("{label} est hors ligne : le message partira dès son retour"), false);
                 }
                 self.add_text(&label, letter, false);
@@ -1592,6 +1607,7 @@ impl Actor {
         let h = id_hex(&id);
         self.send_to(&id, Msg::Removed);
         self.state.friends.retain(|f| f.id != h);
+        self.outbox.remove(&id);
         let ids: Vec<TransferId> =
             self.outs.iter().filter(|(_, t)| t.to == id).map(|(k, _)| *k).chain(self.ins.iter().filter(|(_, t)| t.from == id).map(|(k, _)| *k)).collect();
         for t in ids {
@@ -2148,8 +2164,11 @@ impl Actor {
         self.send_to(&peer, net::presence_msg(self.shown_presence()));
         self.letter_in.remove(&peer);
         // Messages écrits pendant son absence : avant la proposition de leurs pièces jointes
-        for l in self.outbox.remove(&peer).unwrap_or_default() {
-            self.send_letter(&peer, &l);
+        if let Some(letters) = self.outbox.remove(&peer) {
+            for l in &letters {
+                self.send_letter(&peer, l);
+            }
+            self.save_state();
         }
         self.retry.remove(&peer);
         self.warned.remove(&peer);
