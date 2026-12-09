@@ -82,6 +82,7 @@ pub fn run() -> eframe::Result {
     // (TF_SANS_MAJ : essais, rien n'est inscrit dans Windows)
     if !update::store_install() && std::env::var_os("TF_SANS_MAJ").is_none() {
         let _ = notify::register_actions();
+        let _ = notify::set_start_menu(true);
     }
     if !update::store_install() && early.context_menu && std::env::var_os("TF_SANS_MAJ").is_none() {
         let _ = notify::set_context_menu(true, tr("Envoyer avec SendDirect"));

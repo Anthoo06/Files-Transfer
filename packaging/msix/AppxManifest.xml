@@ -7,9 +7,10 @@
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap uap5 rescap">
+  IgnorableNamespaces="uap uap3 uap5 rescap">
 
   <Identity Name="{{NOM}}" Publisher="{{EDITEUR}}" Version="{{VERSION}}" ProcessorArchitecture="x64" />
 
@@ -44,11 +45,9 @@
           <uap5:StartupTask TaskId="TransfertFichierDemarrage" Enabled="false" DisplayName="SendDirect" />
         </uap5:Extension>
         <!-- Adresse senddirect: : boutons « Accepter » et « Refuser » des notifications -->
-        <uap:Extension Category="windows.protocol">
-          <uap:Protocol Name="senddirect" Parameters="--action &quot;%1&quot;">
-            <uap:DisplayName>SendDirect</uap:DisplayName>
-          </uap:Protocol>
-        </uap:Extension>
+        <uap3:Extension Category="windows.protocol">
+          <uap3:Protocol Name="senddirect" Parameters="--action &quot;%1&quot;" />
+        </uap3:Extension>
       </Extensions>
     </Application>
   </Applications>

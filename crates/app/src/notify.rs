@@ -49,6 +49,34 @@ pub fn set_context_menu(on: bool, label: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Raccourci « SendDirect » du menu Démarrer (version hors Store) : sans lui, la
+/// recherche de Windows ne trouve pas l'application. Remis à jour à chaque lancement
+/// (l'application a pu être déplacée).
+pub fn set_start_menu(on: bool) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        let lnk = start_menu_link().ok_or_else(|| anyhow::anyhow!("dossier du menu Démarrer introuvable"))?;
+        if !on {
+            let _ = std::fs::remove_file(&lnk);
+            return Ok(());
+        }
+        let exe = std::env::current_exe()?;
+        // Fil à part : COM y est initialisé sans toucher à celui de l'interface
+        std::thread::spawn(move || win::write_shortcut(&lnk, &exe)).join().map_err(|_| anyhow::anyhow!("raccourci non créé"))?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on;
+        Ok(())
+    }
+}
+
+/// Emplacement du raccourci dans le menu Démarrer de l'utilisateur.
+pub fn start_menu_link() -> Option<std::path::PathBuf> {
+    let appdata = std::path::PathBuf::from(std::env::var_os("APPDATA")?);
+    Some(appdata.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("SendDirect.lnk"))
+}
+
 /// Icône de l'application (RVBA, `n`×`n`) : disque sombre cerclé de cyan,
 /// une flèche qui monte et une qui descend.
 pub fn icon_rgba(n: u32) -> Vec<u8> {
@@ -533,6 +561,37 @@ mod win {
         Ok(())
     }
 
+    /// Écrit un raccourci vers `exe`, avec le nom des notifications (elles sont alors
+    /// reconnues comme venant de SendDirect).
+    pub fn write_shortcut(lnk: &std::path::Path, exe: &std::path::Path) -> anyhow::Result<()> {
+        use windows::core::{Interface, HSTRING};
+        use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+        use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        if let Some(dir) = lnk.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // SAFETY : objets COM créés et utilisés sur ce fil ; chaînes valides pendant les appels.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(&HSTRING::from(exe))?;
+            if let Some(dir) = exe.parent() {
+                link.SetWorkingDirectory(&HSTRING::from(dir))?;
+            }
+            link.SetIconLocation(&HSTRING::from(exe), 0)?;
+            link.SetDescription(&HSTRING::from("Envoyer des fichiers d'un PC à l'autre"))?;
+            let props: IPropertyStore = link.cast()?;
+            props.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(AUMID))?;
+            props.Commit()?;
+            let file: IPersistFile = link.cast()?;
+            file.Save(&HSTRING::from(lnk), true)?;
+        }
+        Ok(())
+    }
+
     pub fn set_context_menu(on: bool, label: &str) -> anyhow::Result<()> {
         let exe = std::env::current_exe()?;
         let exe = exe.display();
@@ -605,5 +664,36 @@ mod tests {
     fn adresses_des_boutons() {
         assert_eq!(SCHEME, "senddirect");
         assert!(SEND_ARG.starts_with("--") && ACTION_ARG.starts_with("--") && SEND_ARG != ACTION_ARG);
+    }
+
+    #[test]
+    fn emplacement_du_raccourci() {
+        let p = start_menu_link().expect("APPDATA connu sous Windows");
+        assert!(p.ends_with(std::path::Path::new("Microsoft").join("Windows").join("Start Menu").join("Programs").join("SendDirect.lnk")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raccourci_du_menu_demarrer() {
+        let d = std::env::temp_dir().join(format!("tf-raccourci-{}", std::process::id()));
+        let lnk = d.join("sous-dossier").join("SendDirect.lnk");
+        let exe = std::env::current_exe().unwrap();
+        std::thread::spawn({
+            let (lnk, exe) = (lnk.clone(), exe.clone());
+            move || win::write_shortcut(&lnk, &exe)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        let bytes = std::fs::read(&lnk).unwrap();
+        assert_eq!(&bytes[..4], &[0x4C, 0, 0, 0], "en-tête d'un raccourci Windows");
+        let utf16 = |s: &str| s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(has(&utf16(win::AUMID)), "nom des notifications dans le raccourci");
+        let name = exe.file_name().unwrap().to_string_lossy().to_string();
+        assert!(has(&utf16(&name)) || has(name.as_bytes()), "chemin de l'application dans le raccourci");
+        // Réécrit sans erreur (lancement suivant)
+        std::thread::spawn(move || win::write_shortcut(&lnk, &exe)).join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
