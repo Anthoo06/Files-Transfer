@@ -1,4 +1,4 @@
-//! Application de bureau SendDirect (interface egui).
+//! Application de bureau DirectSend (interface egui).
 //!
 //! Toute la logique (réseau, chiffrement, fichiers) est dans `tf-core` :
 //! l'interface lit le `Model` partagé et envoie des `Cmd`.
@@ -39,7 +39,7 @@ pub fn run() -> eframe::Result {
     i18n::set(early.language.unwrap_or_else(system_lang));
     // Une seule fenêtre à la fois : deux copies écriraient l'une sur l'autre
     install_crash_hook(config_dir.clone());
-    // Clic droit « Envoyer avec SendDirect » : le fichier est déposé pour la fenêtre
+    // Clic droit « Envoyer avec DirectSend » : le fichier est déposé pour la fenêtre
     // ouverte (Windows lance une copie par fichier choisi)
     let to_send = send_args();
     if !to_send.is_empty() {
@@ -68,8 +68,8 @@ pub fn run() -> eframe::Result {
             return Ok(());
         }
         rfd::MessageDialog::new()
-            .set_title("SendDirect")
-            .set_description(tr("SendDirect est déjà ouvert. Retrouvez-le dans la barre des tâches."))
+            .set_title("DirectSend")
+            .set_description(tr("DirectSend est déjà ouvert. Retrouvez-le dans la barre des tâches."))
             .set_level(rfd::MessageLevel::Info)
             .show();
         return Ok(());
@@ -85,7 +85,7 @@ pub fn run() -> eframe::Result {
         let _ = notify::set_start_menu(true);
     }
     if !update::store_install() && early.context_menu && std::env::var_os("TF_SANS_MAJ").is_none() {
-        let _ = notify::set_context_menu(true, tr("Envoyer avec SendDirect"));
+        let _ = notify::set_context_menu(true, tr("Envoyer avec DirectSend"));
     }
     eframe::run_native(
         "Transfert Fichier",
@@ -399,7 +399,7 @@ pub fn native_options() -> eframe::NativeOptions {
     let icon = egui::IconData { rgba: notify::icon_rgba(64), width: 64, height: 64 };
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SendDirect")
+            .with_title("DirectSend")
             .with_icon(Arc::new(icon))
             .with_inner_size([1060.0, 720.0])
             .with_min_inner_size([820.0, 560.0])
@@ -728,7 +728,7 @@ impl App {
 impl eframe::App for App {
     /// Appelé même fenêtre réduite (contrairement à `ui`) : les demandes sont signalées tout de suite.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Clic droit « Envoyer avec SendDirect » : le fichier devient une pièce jointe
+        // Clic droit « Envoyer avec DirectSend » : le fichier devient une pièce jointe
         if self.inbox_at.elapsed() > Duration::from_millis(400) {
             self.inbox_at = Instant::now();
             let (dropped, actions) = take_dropped(self.core.config_dir());
@@ -872,7 +872,7 @@ impl App {
             ui.vertical_centered(|ui| {
                 theme::logo(ui, &p, 48.0);
                 ui.add_space(12.0);
-                ui.label(RichText::new("SendDirect").font(title_font(24.0)));
+                ui.label(RichText::new("DirectSend").font(title_font(24.0)));
                 ui.add_space(-4.0);
                 // Compte existant : son nom ; sinon une invitation à le créer
                 let sub = if register { tr("Créez votre compte") } else { self.user.as_str() };
@@ -2046,7 +2046,7 @@ impl App {
                 } else {
                     ui.checkbox(&mut draft.start_with_windows, tr("Lancer au démarrage de Windows"));
                     ui.checkbox(&mut draft.context_menu, tr("Envoyer un fichier par clic droit dans l'Explorateur"))
-                        .on_hover_text(tr("Ajoute « Envoyer avec SendDirect » quand vous faites un clic droit sur un fichier ou un dossier (Windows 11 : dans « Afficher d'autres options »)."));
+                        .on_hover_text(tr("Ajoute « Envoyer avec DirectSend » quand vous faites un clic droit sur un fichier ou un dossier (Windows 11 : dans « Afficher d'autres options »)."));
                 }
 
                 ui.add_space(10.0);
@@ -2084,7 +2084,7 @@ impl App {
         if save {
             if let Some(mut d) = self.draft.clone() {
                 if d.context_menu != v.settings.context_menu {
-                    if let Err(e) = notify::set_context_menu(d.context_menu, tr("Envoyer avec SendDirect")) {
+                    if let Err(e) = notify::set_context_menu(d.context_menu, tr("Envoyer avec DirectSend")) {
                         self.local_notice(&e.to_string(), true);
                         d.context_menu = v.settings.context_menu;
                     }

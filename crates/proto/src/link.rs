@@ -72,7 +72,7 @@ impl FriendLink {
         let start = link
             .to_ascii_lowercase()
             .find(PREFIX)
-            .ok_or_else(|| anyhow!("ce n'est pas un lien d'ami SendDirect (il commence par {PREFIX})"))?;
+            .ok_or_else(|| anyhow!("ce n'est pas un lien d'ami DirectSend (il commence par {PREFIX})"))?;
         let body: String = link[start + PREFIX.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
         let raw = crate::crypto::base32_decode(&body).ok_or_else(|| anyhow!("lien d'ami abîmé"))?;
         if raw.len() < 1 + 24 + 16 || raw[0] != VERSION {

@@ -1,8 +1,8 @@
-# Politique de confidentialité — SendDirect
+# Politique de confidentialité — DirectSend
 
 *Dernière mise à jour : 9 décembre 2026* · [English version](PRIVACY.md)
 
-SendDirect envoie des fichiers et des messages directement d'un ordinateur à
+DirectSend envoie des fichiers et des messages directement d'un ordinateur à
 un autre. Le développeur ne collecte, ne stocke et ne vend aucune donnée
 personnelle.
 

@@ -691,7 +691,7 @@ pub fn logo(ui: &mut Ui, p: &Palette, size: f32) {
 
 /// Nom de l'application.
 pub fn brand(ui: &mut Ui, p: &Palette, size: f32) {
-    ui.label(egui::RichText::new("SendDirect").font(title_font(size)).color(p.text));
+    ui.label(egui::RichText::new("DirectSend").font(title_font(size)).color(p.text));
 }
 
 /// Champ de saisie aux couleurs du thème.

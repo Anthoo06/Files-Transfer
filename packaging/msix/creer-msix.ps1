@@ -47,9 +47,11 @@ try {
         Replace('{{VERSION}}', $version4)
     [IO.File]::WriteAllText((Join-Path $dossier 'AppxManifest.xml'), $manifeste, (New-Object Text.UTF8Encoding $false))
 
-    # Outils : la version la plus récente du SDK Windows installé
+    # Outils : ceux du dossier TF_SDK_BIN s'il est donné (paquet NuGet
+    # Microsoft.Windows.SDK.BuildTools), sinon le SDK Windows installé le plus récent
     $outil = {
         param($nom)
+        if ($env:TF_SDK_BIN -and (Test-Path (Join-Path $env:TF_SDK_BIN $nom))) { return (Join-Path $env:TF_SDK_BIN $nom) }
         $f = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\$nom" -ErrorAction SilentlyContinue |
             Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
         if (-not $f) { throw "$nom introuvable : installez le SDK Windows." }
@@ -58,7 +60,7 @@ try {
     # Index des logos (tailles et échelles) : sans lui, Windows n'utilise que les noms exacts
     $makepri = & $outil 'makepri.exe'
     $config = Join-Path ([IO.Path]::GetTempPath()) ("priconfig-" + [guid]::NewGuid() + ".xml")
-    & $makepri createconfig /cf $config /dq en-US_fr-FR_es-ES_zh-CN /o | Out-Host
+    & $makepri createconfig /cf $config /dq en-US_fr-FR_es-ES /o | Out-Host
     & $makepri new /pr $dossier /cf $config /mn (Join-Path $dossier 'AppxManifest.xml') /of (Join-Path $dossier 'resources.pri') /o | Out-Host
     Remove-Item $config -ErrorAction SilentlyContinue
     if ($LASTEXITCODE -ne 0) { throw "makepri a échoué ($LASTEXITCODE)" }

@@ -32,10 +32,10 @@ pub fn register_actions() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Argument du clic droit « Envoyer avec SendDirect » : suivi du fichier ou dossier.
+/// Argument du clic droit « Envoyer avec DirectSend » : suivi du fichier ou dossier.
 pub const SEND_ARG: &str = "--envoyer";
 
-/// Ajoute (ou retire) « Envoyer avec SendDirect » au clic droit des fichiers et des
+/// Ajoute (ou retire) « Envoyer avec DirectSend » au clic droit des fichiers et des
 /// dossiers dans l'Explorateur (`label` : texte du menu, dans la langue choisie).
 pub fn set_context_menu(on: bool, label: &str) -> anyhow::Result<()> {
     #[cfg(windows)]
@@ -49,7 +49,7 @@ pub fn set_context_menu(on: bool, label: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Raccourci « SendDirect » du menu Démarrer (version hors Store) : sans lui, la
+/// Raccourci « DirectSend » du menu Démarrer (version hors Store) : sans lui, la
 /// recherche de Windows ne trouve pas l'application. Remis à jour à chaque lancement
 /// (l'application a pu être déplacée).
 pub fn set_start_menu(on: bool) -> anyhow::Result<()> {
@@ -74,7 +74,7 @@ pub fn set_start_menu(on: bool) -> anyhow::Result<()> {
 /// Emplacement du raccourci dans le menu Démarrer de l'utilisateur.
 pub fn start_menu_link() -> Option<std::path::PathBuf> {
     let appdata = std::path::PathBuf::from(std::env::var_os("APPDATA")?);
-    Some(appdata.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("SendDirect.lnk"))
+    Some(appdata.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("DirectSend.lnk"))
 }
 
 /// Icône de l'application (RVBA, `n`×`n`) : disque sombre cerclé de cyan,
@@ -376,7 +376,7 @@ mod win {
                 nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAY;
                 nid.hIcon = icon;
-                copy(&mut nid.szTip, "SendDirect");
+                copy(&mut nid.szTip, "DirectSend");
                 let ok = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
                 s.added.store(ok, Ordering::SeqCst);
                 ok
@@ -423,7 +423,7 @@ mod win {
         focus_window(true);
     }
 
-    /// Fenêtre « SendDirect » (ou « Transfert Fichier », versions d'avant) de ce programme (`own`) ou d'une autre copie déjà
+    /// Fenêtre « DirectSend » (ou « Transfert Fichier », versions d'avant) de ce programme (`own`) ou d'une autre copie déjà
     /// ouverte : remise au premier plan. `true` si elle a été trouvée.
     pub unsafe fn focus_window(own: bool) -> bool {
         static FOUND: AtomicBool = AtomicBool::new(false);
@@ -435,7 +435,7 @@ mod win {
             }
             let mut buf = [0u16; 64];
             let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            if !matches!(String::from_utf16_lossy(&buf[..n.max(0) as usize]).as_str(), "SendDirect" | "Transfert Fichier") {
+            if !matches!(String::from_utf16_lossy(&buf[..n.max(0) as usize]).as_str(), "DirectSend" | "SendDirect" | "Transfert Fichier") {
                 return 1;
             }
             // Même titre qu'une fenêtre de l'Explorateur ouverte sur le dossier de réception
@@ -500,11 +500,11 @@ mod win {
         let base = format!(r"Software\Classes\{}", super::SCHEME);
         // SAFETY : clés ouvertes puis refermées dans reg_set.
         unsafe {
-            reg_set(&base, None, "URL:SendDirect")?;
+            reg_set(&base, None, "URL:DirectSend")?;
             reg_set(&base, Some("URL Protocol"), "")?;
             reg_set(&format!(r"{base}\shell\open\command"), None, &format!("\"{exe}\" {} \"%1\"", super::ACTION_ARG))?;
             let id = format!(r"Software\Classes\AppUserModelId\{AUMID}");
-            reg_set(&id, Some("DisplayName"), "SendDirect")?;
+            reg_set(&id, Some("DisplayName"), "DirectSend")?;
         }
         Ok(())
     }
@@ -540,7 +540,8 @@ mod win {
         notifier.Show(&toast)
     }
 
-    /// Clés du menu contextuel : fichiers (`*`) et dossiers.
+    /// Clés du menu contextuel : fichiers (`*`) et dossiers (nom de clé gardé d'avant le
+    /// renommage en DirectSend, pour retrouver et retirer celles déjà créées).
     const MENU_KEYS: [&str; 2] = [r"Software\Classes\*\shell\SendDirect", r"Software\Classes\Directory\shell\SendDirect"];
 
     /// Écrit la valeur `name` (`None` : valeur par défaut) de la clé `path`, créée au besoin.
@@ -562,7 +563,7 @@ mod win {
     }
 
     /// Écrit un raccourci vers `exe`, avec le nom des notifications (elles sont alors
-    /// reconnues comme venant de SendDirect).
+    /// reconnues comme venant de DirectSend).
     pub fn write_shortcut(lnk: &std::path::Path, exe: &std::path::Path) -> anyhow::Result<()> {
         use windows::core::{Interface, HSTRING};
         use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
@@ -669,14 +670,14 @@ mod tests {
     #[test]
     fn emplacement_du_raccourci() {
         let p = start_menu_link().expect("APPDATA connu sous Windows");
-        assert!(p.ends_with(std::path::Path::new("Microsoft").join("Windows").join("Start Menu").join("Programs").join("SendDirect.lnk")));
+        assert!(p.ends_with(std::path::Path::new("Microsoft").join("Windows").join("Start Menu").join("Programs").join("DirectSend.lnk")));
     }
 
     #[cfg(windows)]
     #[test]
     fn raccourci_du_menu_demarrer() {
         let d = std::env::temp_dir().join(format!("tf-raccourci-{}", std::process::id()));
-        let lnk = d.join("sous-dossier").join("SendDirect.lnk");
+        let lnk = d.join("sous-dossier").join("DirectSend.lnk");
         let exe = std::env::current_exe().unwrap();
         std::thread::spawn({
             let (lnk, exe) = (lnk.clone(), exe.clone());

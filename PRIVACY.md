@@ -1,8 +1,8 @@
-# Privacy policy — SendDirect
+# Privacy policy — DirectSend
 
 *Last updated: December 9, 2026* · [Version française](CONFIDENTIALITE.md)
 
-SendDirect sends files and messages directly from one computer to another.
+DirectSend sends files and messages directly from one computer to another.
 The developer does not collect, store or sell any personal data.
 
 ## What stays on your computer

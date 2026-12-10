@@ -58,7 +58,7 @@ pub fn crash_report(config: &Path, version: &str, what: &str) -> Option<PathBuf>
         k += 1;
     }
     let text = format!(
-        "SendDirect {version}\nWindows {}\nDate (UTC) : {}\n\n{what}\n",
+        "DirectSend {version}\nWindows {}\nDate (UTC) : {}\n\n{what}\n",
         std::env::consts::ARCH,
         stamp().replace('_', " ")
     );
@@ -138,7 +138,7 @@ mod tests {
         let a = crash_report(&d, "1.0", "a").unwrap();
         let b = crash_report(&d, "1.0", "b").unwrap();
         assert_ne!(a, b);
-        assert!(std::fs::read_to_string(&a).unwrap().contains("SendDirect 1.0"));
+        assert!(std::fs::read_to_string(&a).unwrap().contains("DirectSend 1.0"));
         assert!(std::fs::read_to_string(&b).unwrap().ends_with("b\n"));
         let _ = std::fs::remove_dir_all(&d);
     }

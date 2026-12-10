@@ -1991,7 +1991,7 @@ impl Actor {
                     self.refresh_people();
                     self.model(|m| {
                         m.attention = true;
-                        m.alerts.push((format!("{name} veut devenir votre ami"), "Ouvrez SendDirect pour accepter ou refuser.".into(), None));
+                        m.alerts.push((format!("{name} veut devenir votre ami"), "Ouvrez DirectSend pour accepter ou refuser.".into(), None));
                     });
                     self.notice(format!("{name} veut devenir votre ami"), false);
                     Self::reply_and_close(conn, send, Msg::Pending);
@@ -2280,7 +2280,7 @@ impl Actor {
             if let Some(l) = done.filter(|l| !l.is_empty()) {
                 let from = self.friend_label(&peer);
                 self.letter_items.extend(l.items.iter().copied());
-                let body = if !l.title.is_empty() { l.title.clone() } else { "Ouvrez SendDirect pour le lire.".into() };
+                let body = if !l.title.is_empty() { l.title.clone() } else { "Ouvrez DirectSend pour le lire.".into() };
                 self.add_text(&from, l, true);
                 self.notice(format!("{from} vous a envoyé un message"), false);
                 self.model(|m| {

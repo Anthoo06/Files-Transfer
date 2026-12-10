@@ -53,11 +53,11 @@ fn valeurs_a_remplir() {
 fn langues_du_paquet() {
     const SCRIPT: &str = include_str!("../../../packaging/msix/creer-msix.ps1");
     let langs: Vec<&str> = MANIFEST.split("<Resource Language=\"").skip(1).filter_map(|s| s.split('"').next()).collect();
-    assert_eq!(langs, ["en-US", "fr-FR", "es-ES", "zh-CN"]);
+    // (Pas de fiche chinoise sur le Store : l'appli reste traduite en chinois)
+    assert_eq!(langs, ["en-US", "fr-FR", "es-ES"]);
     // Les ressources du paquet sont créées pour les mêmes langues
     assert!(SCRIPT.contains(&format!("/dq {} ", langs.join("_"))), "makepri doit recevoir les langues du manifeste");
-    // Une langue par langue de l'interface
-    assert_eq!(langs.len(), tf_core::Lang::ALL.len());
+    assert!(langs.len() <= tf_core::Lang::ALL.len(), "seulement des langues que l'appli parle");
 }
 
 /// GitHub ne fait plus que fabriquer le paquet du Store : aucune version publiée.
@@ -77,9 +77,31 @@ fn politique_de_confidentialite() {
     const EN: &str = include_str!("../../../PRIVACY.md");
     const FR: &str = include_str!("../../../CONFIDENTIALITE.md");
     for doc in [EN, FR] {
-        assert!(doc.lines().next().unwrap_or("").contains("SendDirect"), "titre au nom de l'appli");
+        assert!(doc.lines().next().unwrap_or("").contains("DirectSend"), "titre au nom de l'appli");
         assert!(!doc.contains("Transfert Fichier"), "ancien nom");
         assert!(doc.contains("github.com/Anthoo06/Files-Transfer/issues"), "contact");
     }
     assert!(EN.contains("(CONFIDENTIALITE.md)") && FR.contains("(PRIVACY.md)"), "liens entre les deux versions");
+}
+
+/// L'appli s'appelle DirectSend partout où on la voit ; les noms techniques d'avant
+/// restent, pour ne rien casser chez ceux qui l'ont déjà.
+#[test]
+fn nom_de_l_appli() {
+    const LIB: &str = include_str!("../src/lib.rs");
+    const NOTIFY: &str = include_str!("../src/notify.rs");
+    const THEME: &str = include_str!("../src/theme.rs");
+    const I18N: &str = include_str!("../../core/src/i18n.rs");
+    assert_eq!(MANIFEST.matches("DirectSend – PC to PC Transfer").count(), 2, "nom du paquet et de la tuile");
+    assert!(!MANIFEST.contains("SendDirect"), "ancien nom dans le manifeste");
+    for (f, src) in [("lib.rs", LIB), ("theme.rs", THEME), ("i18n.rs", I18N)] {
+        assert!(!src.contains("SendDirect"), "ancien nom affiché dans {f}");
+    }
+    assert!(LIB.contains(".with_title(\"DirectSend\")"), "titre de la fenêtre");
+    // Gardés : adresse des boutons de notification, identifiant Windows, clés du clic droit
+    assert!(MANIFEST.contains(r#"Protocol Name="senddirect""#));
+    assert!(NOTIFY.contains(r#"AUMID: &str = "SendDirect.App""#));
+    assert!(NOTIFY.contains(r"shell\SendDirect"));
+    // Une autre copie ouverte sous l'ancien nom est encore reconnue
+    assert!(NOTIFY.contains(r#""DirectSend" | "SendDirect" | "Transfert Fichier""#));
 }

@@ -56,7 +56,7 @@ pub struct Settings {
     pub notifications: bool,
     /// Lancer l'application à l'ouverture de la session Windows
     pub start_with_windows: bool,
-    /// « Envoyer avec SendDirect » dans le clic droit de l'Explorateur
+    /// « Envoyer avec DirectSend » dans le clic droit de l'Explorateur
     pub context_menu: bool,
     /// Apparence : halos (prêts ou personnels) ou une couleur pour toute l'application
     pub look: Look,

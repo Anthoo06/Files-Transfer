@@ -15,7 +15,7 @@
   <Identity Name="{{NOM}}" Publisher="{{EDITEUR}}" Version="{{VERSION}}" ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>SendDirect – PC to PC Transfer</DisplayName>
+    <DisplayName>DirectSend – PC to PC Transfer</DisplayName>
     <PublisherDisplayName>{{EDITEUR_AFFICHE}}</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -28,13 +28,12 @@
     <Resource Language="en-US" />
     <Resource Language="fr-FR" />
     <Resource Language="es-ES" />
-    <Resource Language="zh-CN" />
   </Resources>
 
   <Applications>
     <Application Id="TransfertFichier" Executable="transfert-fichier.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="SendDirect – PC to PC Transfer"
+        DisplayName="DirectSend – PC to PC Transfer"
         Description="Send files and folders straight to your friends, end-to-end encrypted."
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
@@ -45,7 +44,7 @@
         <!-- Lancement à l'ouverture de session : désactivé par défaut, activable dans
              Paramètres › Applications › Démarrage (la clé Run ne marche pas dans un paquet) -->
         <uap5:Extension Category="windows.startupTask">
-          <uap5:StartupTask TaskId="TransfertFichierDemarrage" Enabled="false" DisplayName="SendDirect" />
+          <uap5:StartupTask TaskId="TransfertFichierDemarrage" Enabled="false" DisplayName="DirectSend" />
         </uap5:Extension>
         <!-- Adresse senddirect: : boutons « Accepter » et « Refuser » des notifications -->
         <uap3:Extension Category="windows.protocol">
